@@ -6,6 +6,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, write
 import { join, resolve } from "node:path";
 import { captureBase } from "./snapshot.js";
 import { renderTask } from "./task.js";
+import { VERSION } from "../version.js";
 
 export interface RunOptions {
   rounds: number;
@@ -29,6 +30,7 @@ export interface StepRecord {
 
 export interface RunState {
   version: 1;
+  plugin: string;
   id: string;
   createdAt: string;
   updatedAt: string;
@@ -152,6 +154,7 @@ export function createRun(opts: {
   ledger.write("task.md", renderTask(opts.prompt));
   const state: RunState = {
     version: 1,
+    plugin: `opencode-team-solve ${VERSION}`,
     id,
     createdAt: now.toISOString(),
     updatedAt: now.toISOString(),
