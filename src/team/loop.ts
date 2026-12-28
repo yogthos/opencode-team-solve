@@ -125,8 +125,19 @@ function makeCtx(env: TeamEnv, options: TeamSolveOptions, run: Run): RunCtx {
   };
 }
 
+// A cancel request persisted in the run folder is how another process (or a
+// user) asks the owning process to stop: the watcher below aborts the run's
+// controller, and every boundary check reads it too.
+function cancelRequested(ctx: RunCtx): boolean {
+  try {
+    return ctx.run.ledger.exists("cancel-request");
+  } catch {
+    return false;
+  }
+}
+
 function isCancelled(ctx: RunCtx): boolean {
-  return Boolean(ctx.active?.controller.signal.aborted) || Boolean(ctx.env.signal?.aborted);
+  return Boolean(ctx.active?.controller.signal.aborted) || Boolean(ctx.env.signal?.aborted) || cancelRequested(ctx);
 }
 
 function signalFor(ctx: RunCtx): AbortSignal {
@@ -153,6 +164,9 @@ function setPhase(ctx: RunCtx, phase: Phase): void {
 }
 
 function markCancelled(ctx: RunCtx, note = "cancelled before verify"): void {
+  try {
+    ctx.run.ledger.remove("cancel-request");
+  } catch {}
   if (ctx.state.status === "cancelled") return;
   ctx.state.status = "cancelled";
   ctx.state.verdict = "FAIL";
@@ -193,6 +207,33 @@ interface AgentOutcome {
   tokens?: { input?: number; output?: number };
 }
 
+// Send a prompt to a role session and wait for its turn; when the run's
+// signal aborts (cancel, cancel-request, caller abort) the session is
+// interrupted and the turn ends as interrupted at once.
+async function sendAbortable(ctx: RunCtx, sessionID: string, text: string): Promise<RoleTurnResult> {
+  const signal = signalFor(ctx);
+  const promise = ctx.env.runtime.send(sessionID, text);
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<null>((resolve) => {
+    onAbort = () => {
+      void Promise.resolve(ctx.env.runtime.interrupt(sessionID)).catch(() => {});
+      resolve(null);
+    };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    const r = await Promise.race([promise.then((x) => x), aborted]);
+    if (r === null) {
+      void promise.catch(() => {});
+      return { sessionID, text: "", outcome: "interrupted", error: "cancelled", durationMs: 0 };
+    }
+    return r;
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function runAgent(
   ctx: RunCtx,
   roleId: RoleId,
@@ -200,10 +241,9 @@ async function runAgent(
   round: number | undefined,
   prompt: string,
   target: (reply: string) => string[] | Promise<string[]>,
-  opts?: { maxNudges?: number; requiresComplete?: boolean }
+  opts?: { maxNudges?: number }
 ): Promise<AgentOutcome> {
   const role = ROLES[roleId];
-  const requiresComplete = opts?.requiresComplete ?? role.tools === "none";
   const where = round !== undefined ? ` (round ${round})` : "";
   const title = `team-solve ${ctx.run.id}: ${role.title}${round !== undefined ? ` r${round}` : ""}`;
   await say(ctx, `team-solve: ${role.title}${where}`, `run ${ctx.run.id}`);
@@ -241,6 +281,21 @@ async function runAgent(
   let tokensIn = 0;
   let tokensOut = 0;
   try {
+    if (isCancelled(ctx)) {
+      // cancelled while the session was starting: stop it before it is prompted
+      try {
+        await ctx.env.runtime.interrupt(sessionID);
+      } catch {}
+      ctx.run.ledger.record(ctx.state, {
+        step,
+        round,
+        role: role.agentId,
+        status: "cancelled",
+        sessionID,
+        note: "cancelled before the role was prompted",
+      });
+      return { ...empty([]), sessionID, cancelled: true };
+    }
     let reply: RoleTurnResult;
     let problems: string[] = [];
     let nudges = 0;
@@ -248,7 +303,7 @@ async function runAgent(
     let message = prompt;
     for (;;) {
       try {
-        reply = await ctx.env.runtime.send(sessionID, message);
+        reply = await sendAbortable(ctx, sessionID, message);
       } catch (e) {
         const note = `the ${role.agentId} session failed: ${errMsg(e)}`;
         ctx.run.ledger.record(ctx.state, {
@@ -259,9 +314,16 @@ async function runAgent(
           sessionID,
           durationMs: totalDuration,
           cost: totalCost || undefined,
+          tokens: tokensIn || tokensOut ? { input: tokensIn, output: tokensOut } : undefined,
           note,
         });
-        return { ...empty([note]), sessionID, durationMs: totalDuration, cost: totalCost || undefined };
+        return {
+          ...empty([note]),
+          sessionID,
+          durationMs: totalDuration,
+          cost: totalCost || undefined,
+          tokens: tokensIn || tokensOut ? { input: tokensIn, output: tokensOut } : undefined,
+        };
       }
       totalDuration += reply.durationMs;
       if (typeof reply.cost === "number") totalCost += reply.cost;
@@ -297,25 +359,26 @@ async function runAgent(
       problems = await target(reply.text);
       const terminalFailure = reply.outcome === "failed" || reply.outcome === "unknown";
       const cutoff = reply.finish === "length";
-      const needsMore = problems.length > 0 || terminalFailure || (requiresComplete && cutoff);
+      // A cut-off turn is never accepted as complete completion evidence, for
+      // any role: the role is told and gets a chance to finish.
+      const needsMore = problems.length > 0 || terminalFailure || cutoff;
       if (!needsMore || nudges >= maxNudges) break;
       nudges++;
       const parts: string[] = [];
       if (problems.length > 0) parts.push(`not done: ${problems.join("; ")}.`);
       if (terminalFailure) parts.push(`the previous turn did not complete (${reply.error ?? reply.outcome}).`);
-      if (requiresComplete && cutoff) parts.push("your reply was cut off at the token limit before it finished.");
+      if (cutoff) parts.push("your reply was cut off at the token limit before it finished.");
       message = `${parts.join(" ")} Continue and finish your part now.`;
       await say(ctx, `team-solve: ${role.title}${where} — not done yet`, parts.join(" "));
     }
     const terminalFailure = reply.outcome === "failed" || reply.outcome === "unknown";
     const cutoff = reply.finish === "length";
     const completed = reply.outcome === "succeeded" && !cutoff;
-    const ok = !terminalFailure && problems.length === 0 && !(requiresComplete && cutoff);
+    const ok = !terminalFailure && problems.length === 0 && !cutoff;
     const notes: string[] = [];
     if (problems.length > 0) notes.push(problems.join("; "));
     else if (terminalFailure) notes.push(reply.error ?? `the turn ended ${reply.outcome}`);
-    else if (requiresComplete && cutoff) notes.push("the reply was cut off at the token limit before it finished");
-    else if (cutoff) notes.push("the turn was cut off at the token limit (its files were kept)");
+    else if (cutoff) notes.push("the response was cut off at the token limit before it finished");
     else if (reply.error) notes.push(reply.error);
     ctx.run.ledger.record(ctx.state, {
       step,
@@ -432,7 +495,7 @@ async function stepSolve(
 async function stepFinalize(ctx: RunCtx, round: number): Promise<boolean> {
   const checkLog = ctx.run.ledger.read("test-output.log") ?? "";
   const msg = finalizeUserMessage(ctx.runRel, tail(checkLog.trim(), 1500));
-  const r = await runAgent(ctx, "solver", "finalize", round, msg, () => [], { maxNudges: 0 });
+  const r = await runAgent(ctx, "solver", "finalize", round, msg, () => [], { maxNudges: 1 });
   return r.ok;
 }
 
@@ -467,7 +530,11 @@ async function stepReproduce(ctx: RunCtx): Promise<boolean> {
   const base = (ctx.run.ledger.read("base.txt") ?? "").trim();
   let clean: string | null = existsSync(treePath) ? treePath : null;
   if (!clean && base) clean = createCleanTree(ctx.env.cwd, ctx.runDir, base);
-  let proof: { proven: boolean; status: number; output: string } = { proven: false, status: 0, output: "" };
+  // The project diff as it stands before the reproducer runs: a manual
+  // reproduce step happens after the solver's changes, so "changed nothing"
+  // means the diff did not move, not that the tree is clean.
+  const initialDiff = computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).diff;
+  let proof: { proven: boolean; status: number; output: string; error?: string } = { proven: false, status: 0, output: "" };
   const target = async (): Promise<string[]> => {
     const problems: string[] = [];
     try {
@@ -478,7 +545,7 @@ async function stepReproduce(ctx: RunCtx): Promise<boolean> {
       );
       return problems;
     }
-    if (computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).diff.trim().length > 0) {
+    if (computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).diff !== initialDiff) {
       problems.push("the reproduction must live in the run folder only: the project's files are unchanged");
     }
     if (!clean) return problems; // no clean copy to prove it on: leave it unproven, the Check ignores it
@@ -489,8 +556,9 @@ async function stepReproduce(ctx: RunCtx): Promise<boolean> {
       signal: signalFor(ctx),
     });
     if (!proof.proven) {
+      const why = proof.error ? ` (${proof.error})` : "";
       problems.push(
-        `repro exits ${proof.status} on the tree as the run found it (${ctx.runRel}/repro-baseline.log): it reproduces nothing. It must exit non-zero while the behaviour the Prompt describes is present.`
+        `repro is not a valid reproduction${why}: on the tree as the run found it it must exit non-zero on its own (${ctx.runRel}/repro-baseline.log); an exit that never happened (timeout, spawn failure, signal) proves nothing, and exit 0 reproduces nothing. Exit status: ${proof.status}.`
       );
     }
     return problems;
@@ -793,17 +861,19 @@ async function phaseRepair(ctx: RunCtx): Promise<void> {
   await stepRepair(ctx, repairIndex, feedback);
   ensureHeadNote(ctx);
   const after = computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).diff;
+  // The counters, the step record and the next phase are persisted in one
+  // atomic state write: a crash replays the repair turn at worst, it never
+  // double-counts a repair or skips its Check.
   ctx.state.repairs = repairIndex;
   ctx.state.round = (ctx.state.round ?? 1) + 1;
-  ctx.run.ledger.saveState(ctx.state);
   if (after === before) {
+    ctx.state.phase = "finalize";
     ctx.run.ledger.record(ctx.state, {
       step: "repair",
       round: ctx.state.round,
       status: "skipped",
       note: "no progress: the repair changed nothing; stopping the loop",
     });
-    setPhase(ctx, "finalize");
     return;
   }
   setPhase(ctx, "test");
@@ -811,14 +881,19 @@ async function phaseRepair(ctx: RunCtx): Promise<void> {
 
 async function phaseFinalize(ctx: RunCtx): Promise<void> {
   if (ctx.state.finalized) {
-    setPhase(ctx, "judge");
+    // Never observed from this code path (finalized is persisted together
+    // with phase "test"); if a state says otherwise, run the Check and review
+    // rather than skipping to the judge.
+    setPhase(ctx, "test");
     return;
   }
-  ctx.state.finalized = true;
   await stepFinalize(ctx, ctx.state.round ?? 1);
   ensureHeadNote(ctx);
+  // `finalized` and the round are persisted together with phase "test" in one
+  // write: a crash replays the finalize turn at worst; it cannot skip the
+  // Check and review that follow.
+  ctx.state.finalized = true;
   ctx.state.round = (ctx.state.round ?? 1) + 1;
-  ctx.run.ledger.saveState(ctx.state);
   setPhase(ctx, "test");
 }
 
@@ -890,7 +965,16 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
     if (ctx.env.signal.aborted) active.controller.abort();
     else ctx.env.signal.addEventListener("abort", onEnvAbort, { once: true });
   }
+  // Another process cannot abort this controller directly: it writes a cancel
+  // request into the run folder, and this watcher notices it.
+  const cancelWatch = setInterval(() => {
+    try {
+      if (ctx.run.ledger.exists("cancel-request")) active.controller.abort();
+    } catch {}
+  }, 100);
+  if (typeof (cancelWatch as { unref?: () => void }).unref === "function") (cancelWatch as unknown as { unref: () => void }).unref();
   const cleanupActive = (): void => {
+    clearInterval(cancelWatch);
     activeRuns.delete(ctx.run.id);
     if (ctx.env.signal) ctx.env.signal.removeEventListener("abort", onEnvAbort);
     ctx.active = undefined;
@@ -907,13 +991,8 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
   } catch (e) {
     cleanupActive();
     if (e instanceof LockCancelledError || active.controller.signal.aborted) {
-      ctx.state.status = "cancelled";
-      ctx.state.verdict = "FAIL";
-      ctx.run.ledger.record(ctx.state, {
-        step: "lock",
-        status: "cancelled",
-        note: "cancelled while waiting for the working tree lock",
-      });
+      ctx.state.phase = ctx.state.phase ?? "plan";
+      markCancelled(ctx, "cancelled while waiting for the working tree lock");
       return { outcome: "cancelled" };
     }
     const msg = errMsg(e);
@@ -924,6 +1003,16 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
     return { outcome: "failed" };
   }
 
+  // Another process may have advanced (or cancelled) the run while this one
+  // waited for the tree: reload, then honour a cancellation that arrived
+  // during the wait instead of overwriting it with "running".
+  reloadState(ctx);
+  if (active.controller.signal.aborted || ctx.env.signal?.aborted || cancelRequested(ctx) || ctx.state.status === "cancelled") {
+    cleanupActive();
+    lock.release();
+    markCancelled(ctx, "cancelled while waiting for the working tree");
+    return { outcome: "cancelled" };
+  }
   if (ctx.state.status !== "done") {
     ctx.state.status = "running";
     ctx.state.error = undefined;
@@ -1001,9 +1090,9 @@ export function buildReport(ctx: RunCtx, files: string[], cancelled: boolean): s
   lines.push(`Review: ${s.review ?? "not run"}${s.judge && s.judge !== "none" ? `; Judge: ${s.judge}` : ""}`);
   if (s.keptBest) lines.push("Kept: the last tree that passed the Check was put back at the end.");
   lines.push(files.length > 0 ? `Files changed: ${files.join(", ")}` : "Files changed: none");
-  const turns = s.steps.filter((x) => x.role).length;
+  const sessions = new Set(s.steps.map((x) => x.sessionID).filter((x): x is string => Boolean(x))).size;
   const cost = s.totalCost ? `; cost $${s.totalCost.toFixed(4)}` : "";
-  lines.push(`Role turns: ${turns}${cost}`);
+  lines.push(`Role sessions: ${sessions}${cost}`);
   if (cancelled) return lines.join("\n");
 
   const review = ctx.run.ledger.read("review.md") ?? "";
@@ -1138,8 +1227,15 @@ export async function resumeRun(env: TeamEnv, runId: string): Promise<{ ok: bool
     return { ok: run.state.verdict === "PASS", report: `Run ${runId} is already done.\n${statusReport(env.cwd, env.runsDirRel, runId)}` };
   }
   const ctx = makeCtx(env, { ...env.options, ...run.state.options }, run);
+  // Resuming is an explicit new execution: a cancel request from before does
+  // not apply, and a cancelled status becomes resumable again.
+  run.ledger.remove("cancel-request");
+  if (run.state.status === "cancelled") {
+    run.state.status = "stalled";
+    run.ledger.saveState(run.state);
+  }
   const owned = await runOwned(ctx, async () => {
-    reloadState(ctx);
+    if (!ctx.run.ledger.exists("start")) captureBase(env.cwd, ctx.runDir, env.runsDirRel);
     ctx.run.ledger.record(ctx.state, {
       step: "resume",
       status: "ok",
@@ -1164,6 +1260,13 @@ export async function runStep(
   const feedback = input.feedback?.trim() || undefined;
   let ok = false;
   let note = "";
+  // An explicit manual step is a new execution: a previous cancel request
+  // does not apply to it.
+  run.ledger.remove("cancel-request");
+  if (run.state.status === "cancelled") {
+    run.state.status = "stalled";
+    run.ledger.saveState(run.state);
+  }
   const owned = await runOwned(ctx, async () => {
     reloadState(ctx);
     if (feedback) {
@@ -1226,6 +1329,12 @@ export async function runStep(
         const r = Math.max(1, round);
         ctx.state.round = r;
         const solved = await stepSolve(ctx, { direct: false, afterFailedDirect: false, round: r, feedback });
+        if (isCancelled(ctx)) {
+          markCancelled(ctx, "cancelled after the solver turn, before the Check");
+          note = "cancelled: the Check did not run";
+          ok = false;
+          break;
+        }
         const chk = await stepTest(ctx, r);
         note = `solver: ${solved ? "targets met" : "did not meet its targets"}; Check: ${chk.kind} ${chk.status === 0 ? "passed" : chk.status === 1 ? "FAILED" : "nothing to run"}`;
         ok = solved;
@@ -1246,6 +1355,12 @@ export async function runStep(
         const repairs = ctx.state.repairs ?? 0;
         const repaired = await stepRepair(ctx, repairs + 1, feedback);
         ensureHeadNote(ctx);
+        if (isCancelled(ctx)) {
+          markCancelled(ctx, "cancelled after the repairer turn, before the Check");
+          note = "cancelled: the Check did not run";
+          ok = false;
+          break;
+        }
         ctx.state.repairs = repairs + 1;
         const r = Math.max(1, round) + 1;
         ctx.state.round = r;
@@ -1257,14 +1372,21 @@ export async function runStep(
       }
       case "finalize": {
         if (!ctx.state.finalized) {
-          ctx.state.finalized = true;
-          await stepFinalize(ctx, Math.max(1, round));
+          const finalOk = await stepFinalize(ctx, Math.max(1, round));
           ensureHeadNote(ctx);
+          if (isCancelled(ctx)) {
+            markCancelled(ctx, "cancelled after the finalize turn, before the Check");
+            note = "cancelled: the Check did not run";
+            ok = false;
+            break;
+          }
+          ctx.state.finalized = true;
+          if (!finalOk) note = "finalize turn did not complete cleanly; ";
         }
         const r = Math.max(1, round) + 1;
         ctx.state.round = r;
         const chk = await stepTest(ctx, r);
-        note = `finalize turn done; Check: ${chk.kind} ${chk.status === 0 ? "passed" : chk.status === 1 ? "FAILED" : "nothing to run"}`;
+        note = `${note}finalize turn done; Check: ${chk.kind} ${chk.status === 0 ? "passed" : chk.status === 1 ? "FAILED" : "nothing to run"}`;
         ok = chk.status === 0;
         setPhase(ctx, "review");
         break;
@@ -1351,48 +1473,64 @@ export function statusReport(cwd: string, runsDirRel: string, runId?: string): s
 }
 
 export async function cancelRun(env: TeamEnv, runId?: string): Promise<string> {
-  const ids = runId ? [runId] : [...activeRuns.keys()];
-  let aborted = 0;
-  let interrupted = 0;
-  for (const id of ids) {
-    const a = activeRuns.get(id);
-    if (!a) continue;
-    if (!a.controller.signal.aborted) {
-      a.controller.abort();
-      aborted++;
-    }
-    for (const sid of [...a.sessions]) {
-      await env.runtime.interrupt(sid);
-      interrupted++;
-    }
-  }
-  // Persisted runs that are not executing here cannot be aborted, but a
-  // stalled/failed one (no live lock holder) can be marked cancelled.
+  if (runId && !isValidRunId(runId)) throw new Error(`invalid run id: ${runId}`);
+  const ids = runId ? [runId] : listRuns(env.cwd, env.runsDirRel);
   const root = resolve(env.cwd, env.runsDirRel);
   const holder = lockHolder(root);
-  const targets = runId ? [runId] : listRuns(env.cwd, env.runsDirRel);
+  let aborted = 0;
+  let interrupted = 0;
+  let requested = 0;
   let marked = 0;
-  for (const id of targets) {
-    if (activeRuns.has(id)) continue;
-    if (holder && holder.run === id) continue; // another live process owns this run
+  for (const id of ids) {
+    let run: Run | undefined;
     try {
-      if (!isValidRunId(id)) continue;
-      const run = openRun(env.cwd, env.runsDirRel, id);
-      if (run.state.status === "running" || run.state.status === "stalled") {
-        run.state.status = "cancelled";
-        run.state.verdict = "FAIL";
-        run.ledger.record(run.state, {
-          step: "cancel",
-          status: "cancelled",
-          note: "cancelled from chat (no active execution in this process)",
-        });
-        marked++;
-      }
+      run = openRun(env.cwd, env.runsDirRel, id);
     } catch {}
+    const a = activeRuns.get(id);
+    if (a) {
+      // Active in this process: whatever its persisted status says (a manual
+      // step on a finished run persists "done" until it ends), abort it now.
+      if (run) {
+        try {
+          run.ledger.write("cancel-request", `${new Date().toISOString()} local\n`);
+          requested++;
+        } catch {}
+      }
+      if (!a.controller.signal.aborted) {
+        a.controller.abort();
+        aborted++;
+      }
+      for (const sid of [...a.sessions]) {
+        await env.runtime.interrupt(sid);
+        interrupted++;
+      }
+      continue;
+    }
+    if (!run) continue;
+    if (run.state.status === "done") continue;
+    if (holder?.run === id) {
+      // Held by another live process: persist the request; its watcher sees it.
+      try {
+        run.ledger.write("cancel-request", `${new Date().toISOString()} remote\n`);
+        requested++;
+      } catch {}
+      continue;
+    }
+    if (run.state.status === "running" || run.state.status === "stalled") {
+      run.state.status = "cancelled";
+      run.state.verdict = "FAIL";
+      run.ledger.record(run.state, {
+        step: "cancel",
+        status: "cancelled",
+        note: "cancelled from chat (no active execution)",
+      });
+      marked++;
+    }
   }
   const parts: string[] = [];
   if (aborted > 0) parts.push(`aborted ${aborted} active run(s)`);
   if (interrupted > 0) parts.push(`interrupted ${interrupted} active role session(s)`);
+  if (requested > 0) parts.push(`left a cancel request for ${requested} run(s)`);
   if (marked > 0) parts.push(`marked ${marked} inactive run(s) cancelled`);
   return parts.length > 0 ? `${parts.join("; ")}${runId ? ` of run ${runId}` : ""}.` : "No active role sessions to interrupt.";
 }

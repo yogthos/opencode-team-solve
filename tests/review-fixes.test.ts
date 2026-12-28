@@ -215,7 +215,7 @@ describe("run ownership", () => {
     // the waiting run never got the tree and recorded why
     const waited = openRun(cwd, RUNS, rb.run).state;
     expect(waited.status).toBe("cancelled");
-    expect(waited.steps.some((s) => s.step === "lock" && s.status === "cancelled")).toBe(true);
+    expect(waited.steps.some((s) => s.step === "cancel" && s.status === "cancelled" && s.note?.includes("waiting for the working tree lock"))).toBe(true);
   });
 
   it("serializes concurrent runs on one working tree: no cross-attributed files, no interleaving", async () => {

@@ -37,7 +37,7 @@ export const TEAM_RUN_DESCRIPTION = `Run one step of an existing team-solve run.
 
 export const TEAM_STATUS_DESCRIPTION = `Show a team-solve run's state (verdict, Check, review, judge, steps, costs) and its folder. Omit run to list the project's recent runs.`;
 
-export const TEAM_CANCEL_DESCRIPTION = `Interrupt the active role sessions of a team-solve run, or of every active run in this project when run is omitted.`;
+export const TEAM_CANCEL_DESCRIPTION = `Cancel a team-solve run, or every run in this project when run is omitted: an active run is aborted and its role sessions interrupted at once; a run held by another OpenCode process is asked to cancel through a cancel-request file in its run folder (its watcher aborts it); an inactive stalled run is marked cancelled.`;
 
 function asRecord(input: unknown): Record<string, unknown> {
   return input && typeof input === "object" ? (input as Record<string, unknown>) : {};

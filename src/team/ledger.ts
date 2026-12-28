@@ -3,8 +3,8 @@
 // state file is the machine-readable record of what the harness did, written
 // atomically (temp file + rename) so a crash never leaves half a JSON file.
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
 import { captureBase } from "./snapshot.js";
 import { renderTask } from "./task.js";
@@ -163,6 +163,10 @@ export class Ledger {
     appendFileSync(this.path(name), content);
   }
 
+  remove(name: string): void {
+    rmSync(this.path(name), { force: true });
+  }
+
   readJson<T>(name: string): T | undefined {
     const raw = this.read(name);
     if (raw === undefined) return undefined;
@@ -273,8 +277,19 @@ export function openRun(cwd: string, runsDirRel: string, id: string): Run {
   if (!isValidRunId(id)) throw new Error(`invalid run id: ${id}`);
   const root = resolve(cwd, runsDirRel);
   const dir = resolve(root, id);
-  if (!dir.startsWith(`${root}/`)) throw new Error(`invalid run id: ${id}`);
-  const ledger = new Ledger(dir);
-  if (!existsSync(join(dir, "state.json"))) throw new Error(`no such run: ${id}`);
-  return { id, dir, ledger, state: ledger.state() };
+  if (!dir.startsWith(`${root}${sep}`)) throw new Error(`invalid run id: ${id}`);
+  // Physical containment: a symlinked run folder pointing outside the runs
+  // root is refused, whatever its lexical path looks like.
+  let realRoot: string;
+  let real: string;
+  try {
+    realRoot = realpathSync(root);
+    real = realpathSync(dir);
+  } catch {
+    throw new Error(`no such run: ${id}`);
+  }
+  if (real !== realRoot && !real.startsWith(`${realRoot}${sep}`)) throw new Error(`invalid run id: ${id}`);
+  const ledger = new Ledger(real);
+  if (!existsSync(join(real, "state.json"))) throw new Error(`no such run: ${id}`);
+  return { id, dir: real, ledger, state: ledger.state() };
 }

@@ -76,9 +76,17 @@ function pidAlive(pid: number): boolean {
   }
 }
 
+// A lock is stale only when its owner is known dead. An alive owner is never
+// displaced, even if its heartbeat expired: two live owners of one working
+// tree is worse than a stuck lock (which the owner itself releases, and a
+// user can remove). Only a lock whose owner cannot be read falls back to the
+// heartbeat age.
 function isStale(lockDir: string, staleMs: number): boolean {
   const owner = readOwner(lockDir);
-  if (owner && owner.pid !== process.pid && !pidAlive(owner.pid)) return true;
+  if (owner) {
+    if (owner.pid === process.pid) return false;
+    return !pidAlive(owner.pid);
+  }
   return heartbeatAge(lockDir) > staleMs;
 }
 

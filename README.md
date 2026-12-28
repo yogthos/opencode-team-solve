@@ -140,23 +140,34 @@ prompt names, else `.`), so a run never stalls on its plan.
   judge's PASS ("no change was needed"). A review or judge that gave no valid
   verdict (narrated, failed, or was cut off at the token limit) counts as
   `none`, never as PASS.
-- **Role outcomes**: a turn that ends `failed`/`unknown`, or a tool-less role
-  cut off at the token limit (`finish: length`), is not accepted; the role is
-  told what is missing and gets up to two more tries in the same session.
+- **Role outcomes**: a turn that ends `failed`/`unknown`, or any role cut off
+  at the token limit (`finish: length`) — full-tool roles and the finalize turn
+  included — is not accepted; the role is told what is missing and gets up to
+  two more tries in the same session.
 - **Targets**: a role is done when its file/target is. A role that cannot start
   is recorded and the loop carries on without it. Cost, tokens and duration are
   summed across all nudged turns.
 - **One run mutates the working tree at a time**: `team_solve`, `team_run` and
-  `resume` take a worktree lock under the runs root (owner file + heartbeat;
-  a dead owner or stale heartbeat is stolen). A second run waits for the tree
-  (cancellable), so concurrent runs never attribute, mix, reset or delete each
-  other's work. Run folders are allocated atomically, and run ids cannot escape
-  the runs root.
-- **Cancellation**: every active run owns an abort controller. `team_cancel`
-  aborts it (including a run still waiting for the lock), interrupts its child
-  sessions, and kills any Check process group through the combined signal; the
-  driver checks cancellation before every phase and the run ends `cancelled`,
-  never continuing to review/judge/verify.
+  `resume` take a worktree lock under the runs root (owner file + heartbeat).
+  A lock is stolen only when its owner process is known dead (or its owner
+  file is unreadable and the heartbeat is stale) — a live owner is never
+  displaced, even if its heartbeat expired, so two live owners cannot exist.
+  A second run waits for the tree (cancellable), reloads persisted state after
+  acquiring the lock, and so never attributes, mixes, resets or deletes another
+  run's work. Run folders are allocated atomically, run ids cannot escape the
+  runs root (lexically or through a symlink), and a runs dir must be a
+  dedicated folder.
+- **Cancellation**: every active run owns an abort controller and a watcher on
+  `<run>/cancel-request`. `team_cancel` aborts local runs at once (including a
+  run waiting for the lock or one starting a role session: a late session is
+  interrupted before it is prompted) and interrupts their role sessions; a run
+  held by *another* OpenCode process gets a cancel-request file in its run
+  folder, which that process's watcher observes — it aborts, kills any Check
+  process group through the combined signal, and ends `cancelled`. A run
+  externally marked cancelled while waiting is never changed back to
+  `running`. Manual steps (`solve`, `repair`, `finalize`) check cancellation
+  before their Check. An explicit `resume` or manual step clears a stale
+  request.
 - **Judged only when needed**: the judge is skipped when the Check passed, no
   repair ran, the review passed and a deliverable exists (or when `samples` are
   the Check). With no deliverable the judge must affirm that no change was
@@ -174,12 +185,20 @@ prompt names, else `.`), so a run never stalls on its plan.
 - Check commands, samples and the reproduction run **asynchronously** in their
   own process group: a timeout or a cancellation kills the whole group (shell
   and children), not only the shell, and the event loop stays free to process
-  cancellation. Samples share one overall Check deadline (at most 10 s each).
+  cancellation. Samples compare stdout only and share one overall Check
+  deadline (at most 10 s each).
+- **Timeout is terminal**: a Check that times out fails the Check — it never
+  enters the baseline comparison and never hands the decision to the judge.
 - **Reproduction**: when the Check names `reproduce`, a fresh
-  `team-reproducer` writes `<run>/repro` and the harness runs it from the root
-  of a clean copy of the base commit; it must exit non-zero there. A
-  reproduction that passes on the untouched tree is rejected ("reproduces
-  nothing"), nudged twice, and if still unproven the Check runs without it.
+  `team-reproducer` (read tools, writes only inside the run folder, plus a
+  shell to run its script) writes `<run>/repro`; the harness runs it from the
+  root of a clean copy of the base commit and requires a **genuine executed
+  non-zero exit**. A timeout, abort, signal, missing interpreter or spawn
+  failure proves nothing, and exit 0 reproduces nothing; the reproducer is
+  told and nudged, and if still unproven the Check runs without it. The
+  reproducer's "did it touch the project" check compares the diff with the
+  diff as it stood before it ran, so a manual `reproduce` step after solver
+  changes is not rejected for those changes.
 - **Baseline and Scope**: the Check first runs on a clean copy of the base
   commit. When it already fails there, only the failing tests the change makes
   fail count against it; pre-existing failures it fixes count for it; the same
@@ -207,14 +226,23 @@ state.json
 `state.json` is the machine-readable record: status, next phase, round, repairs
 run, every step with role/round/session id/status/duration/tokens/cost, the
 Check, review, judge, best tree, verdict. It is written atomically (temp file +
-rename). Files that were already untracked before the run are snapshotted
-(`untracked-base/`) so edits or deletions of them are reported as changes
-without claiming their original content as new work.
+rename), and phase transitions that move counters (`repair`, `finalize`) persist
+the counters, the step record and the next phase in one write, so a crash
+replays a turn at worst — it never double-counts a repair or skips a Check and
+review. Files that were already untracked before the run are snapshotted
+(`untracked-base/`) with their content, mode and symlink target, so edits,
+mode-only changes, retargeted symlinks and deletions are reported as changes
+without claiming their original content as new work. A `cancel-request` file
+exists only while a cancellation is pending.
 
 Each role session is a child of the session that called the tool, visible in
 the session tree; roles get their own agent ids (`team-solver`, …) and colors.
 Cancelled or stalled runs show that state in `team_status`, which marks a
-`running` run with no live execution as `stalled` and offers `resume`.
+`running` run with no live execution as `stalled` and offers `resume`; resume
+initializes a missing base snapshot if the crash happened before it was taken.
+The report's `Role sessions` count is the number of role sessions spawned, and
+cost/tokens are summed across every nudged turn (including turns before a send
+error).
 
 ## Configuration
 

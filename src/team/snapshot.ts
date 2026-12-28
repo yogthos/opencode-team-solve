@@ -5,7 +5,20 @@
 // run's own folder never counts as a change.
 
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { git } from "./git.js";
 import type { ChangedFile } from "./scope.js";
@@ -18,9 +31,37 @@ export interface BaseInfo {
 }
 
 interface UntrackedBaseInfo {
+  kind: "file" | "symlink";
+  mode?: number;
+  symlink?: string;
   sha256: string;
   lines: number | null;
   binary: boolean;
+}
+
+function sha256(buf: Buffer | string): string {
+  return createHash("sha256").update(buf).digest("hex");
+}
+
+// existsSync is false for a broken symlink; lstat tells whether a path is there at all.
+function lexists(p: string): boolean {
+  try {
+    lstatSync(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function kindOf(p: string): "file" | "symlink" | "missing" {
+  try {
+    const st = lstatSync(p);
+    if (st.isSymbolicLink()) return "symlink";
+    if (st.isFile()) return "file";
+    return "missing";
+  } catch {
+    return "missing";
+  }
 }
 
 function excludes(excludeRel: string): string[] {
@@ -87,26 +128,33 @@ export function captureBase(cwd: string, runDir: string, excludeRel: string): Ba
   if (head) writeFileSync(join(runDir, "head.txt"), `${head}\n`);
   const untracked = git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...excludes(excludeRel)]);
   const before = untracked.stdout.split(/\r?\n/).filter((l) => l.length > 0);
-  // Snapshot pre-existing untracked content so later edits and deletions can
-  // be reported without claiming the original content as newly created work.
+  // Snapshot pre-existing untracked content (and mode / symlink target) so
+  // later edits and deletions can be reported without claiming the original
+  // content as newly created work.
   const files: Record<string, UntrackedBaseInfo> = {};
   for (const rel of before) {
     const abs = join(cwd, rel);
-    let buf: Buffer;
+    const copy = untrackedBasePath(runDir, rel);
     try {
-      if (!lstatSync(abs).isFile()) continue;
-      buf = readFileSync(abs);
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink()) {
+        const target = readlinkSync(abs);
+        mkdirSync(dirname(copy), { recursive: true });
+        rmSync(copy, { force: true });
+        symlinkSync(target, copy);
+        files[rel] = { kind: "symlink", symlink: target, sha256: sha256(target), lines: 1, binary: false };
+      } else if (st.isFile()) {
+        const buf = readFileSync(abs);
+        const mode = st.mode & 0o777;
+        mkdirSync(dirname(copy), { recursive: true });
+        rmSync(copy, { force: true });
+        writeFileSync(copy, buf);
+        chmodSync(copy, mode);
+        files[rel] = { kind: "file", mode, sha256: sha256(buf), lines: countLines(buf), binary: isBinary(buf) };
+      }
     } catch {
       continue;
     }
-    const copy = untrackedBasePath(runDir, rel);
-    mkdirSync(dirname(copy), { recursive: true });
-    writeFileSync(copy, buf);
-    files[rel] = {
-      sha256: createHash("sha256").update(buf).digest("hex"),
-      lines: countLines(buf),
-      binary: isBinary(buf),
-    };
   }
   writeFileSync(join(runDir, "untracked-base.json"), JSON.stringify({ files }, null, 2));
   return { isGit: true, base: base || undefined, head: head || undefined, untrackedBefore: before };
@@ -306,21 +354,37 @@ export function computeChanges(cwd: string, runDir: string, excludeRel: string):
     }
     const pre = readUntrackedBase(runDir);
     for (const rel of Object.keys(pre).sort()) {
+      const entry = pre[rel];
       const copyAbs = untrackedBasePath(runDir, rel);
-      if (!existsSync(copyAbs)) continue;
+      if (!lexists(copyAbs)) continue;
       const abs = join(cwd, rel);
-      if (!existsSync(abs)) {
+      const nowKind = kindOf(abs);
+      if (nowKind === "missing") {
         const d = deletedUntrackedEntry(cwd, runDir, rel, copyAbs);
         diff += d.diff;
         changed.push(d.entry);
-      } else {
-        const h = hashFile(abs);
-        if (h && h !== pre[rel].sha256) {
-          const d = modifiedUntrackedEntry(cwd, runDir, rel, copyAbs);
-          diff += d.diff;
-          changed.push(d.entry);
-        }
+        continue;
       }
+      if (nowKind !== entry.kind) {
+        const d = modifiedUntrackedEntry(cwd, runDir, rel, copyAbs);
+        diff += d.diff;
+        changed.push(d.entry);
+        continue;
+      }
+      if (entry.kind === "symlink") {
+        const target = readlinkSync(abs);
+        if (target === entry.symlink) continue;
+        const d = modifiedUntrackedEntry(cwd, runDir, rel, copyAbs);
+        diff += d.diff;
+        changed.push(d.entry);
+        continue;
+      }
+      const nowMode = lstatSync(abs).mode & 0o777;
+      const nowHash = hashFile(abs);
+      if (nowHash === entry.sha256 && nowMode === entry.mode) continue;
+      const d = modifiedUntrackedEntry(cwd, runDir, rel, copyAbs);
+      diff += d.diff;
+      changed.push(d.entry);
     }
     writeFileSync(outPath, diff);
     return { changed, diff };
@@ -368,12 +432,20 @@ export function resetToBase(cwd: string, runDir: string, excludeRel: string): bo
       if (statSync(join(cwd, f)).isFile()) rmSync(join(cwd, f), { force: true });
     } catch {}
   }
-  for (const rel of Object.keys(readUntrackedBase(runDir))) {
+  const pre = readUntrackedBase(runDir);
+  for (const rel of Object.keys(pre)) {
+    const entry = pre[rel];
     const copyAbs = untrackedBasePath(runDir, rel);
-    if (!existsSync(copyAbs)) continue;
+    if (!lexists(copyAbs)) continue;
     const abs = join(cwd, rel);
     mkdirSync(dirname(abs), { recursive: true });
-    copyFileSync(copyAbs, abs);
+    if (lexists(abs)) rmSync(abs, { force: true });
+    if (entry.kind === "symlink") {
+      symlinkSync(entry.symlink ?? readlinkSync(copyAbs), abs);
+    } else {
+      copyFileSync(copyAbs, abs);
+      if (typeof entry.mode === "number") chmodSync(abs, entry.mode);
+    }
   }
   return true;
 }
@@ -389,8 +461,11 @@ export function restorePatch(cwd: string, runDir: string, name: string, excludeR
   if (!resetToBase(cwd, runDir, excludeRel)) return false;
   if (!patch.trim()) return true;
   if (git(cwd, ["apply", "--binary", "-"], { input: patch }).ok) return true;
-  if (resetToBase(cwd, runDir, excludeRel) && current.trim()) {
-    git(cwd, ["apply", "--binary", "-"], { input: current });
+  // The patch did not apply: put back exactly what was there before this call.
+  const reset = resetToBase(cwd, runDir, excludeRel);
+  const rolledBack = reset && (!current.trim() || git(cwd, ["apply", "--binary", "-"], { input: current }).ok);
+  if (!rolledBack) {
+    throw new Error(`could not restore ${name}.patch, and the rollback of the current tree did not apply`);
   }
   return false;
 }

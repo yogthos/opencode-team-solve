@@ -31,7 +31,7 @@ export interface RoleSpec {
   color: string;
   /** GVS5H: generative roles run warmer than executive ones. */
   temperature: number;
-  tools: "none" | "read-only" | "full";
+  tools: "none" | "read-only" | "run-only" | "full";
 }
 
 export const ROLES: Record<RoleId, RoleSpec> = {
@@ -42,7 +42,7 @@ export const ROLES: Record<RoleId, RoleSpec> = {
   reviewer: { id: "reviewer", agentId: "team-reviewer", title: "Reviewer", color: "#bb9af7", temperature: 0.2, tools: "none" },
   repairer: { id: "repairer", agentId: "team-repairer", title: "Repairer", color: "#f7768e", temperature: 0.2, tools: "full" },
   judge: { id: "judge", agentId: "team-judge", title: "Judge", color: "#c0caf5", temperature: 0.2, tools: "none" },
-  reproducer: { id: "reproducer", agentId: "team-reproducer", title: "Reproducer", color: "#ff9e64", temperature: 0.2, tools: "full" },
+  reproducer: { id: "reproducer", agentId: "team-reproducer", title: "Reproducer", color: "#ff9e64", temperature: 0.2, tools: "run-only" },
 };
 
 export const ROLE_IDS = Object.keys(ROLES) as RoleId[];
@@ -52,8 +52,8 @@ export function rolePermissions(role: RoleId, runsDirRel: string, cwd: string): 
   const runGlob = `${runsDirRel}/**`;
   const runAbs = `${cwd.replace(/\/+$/, "")}/${runsDirRel}/**`;
   if (spec.tools === "none") return [{ action: "*", resource: "*", effect: "deny" }];
-  if (spec.tools === "read-only") {
-    return [
+  if (spec.tools === "read-only" || spec.tools === "run-only") {
+    const perms: PermissionRule[] = [
       { action: "*", resource: "*", effect: "deny" },
       { action: "read", resource: "*", effect: "allow" },
       { action: "glob", resource: "*", effect: "allow" },
@@ -63,6 +63,10 @@ export function rolePermissions(role: RoleId, runsDirRel: string, cwd: string): 
       { action: "write", resource: runGlob, effect: "allow" },
       { action: "write", resource: runAbs, effect: "allow" },
     ];
+    // The reproducer also needs a shell to run its reproduction (and chmod it);
+    // it still cannot edit project files with the edit/write tools.
+    if (spec.tools === "run-only") perms.push({ action: "shell", resource: "*", effect: "allow" });
+    return perms;
   }
   // Full-tool roles change the tree; they may not launch agents or start runs.
   return [

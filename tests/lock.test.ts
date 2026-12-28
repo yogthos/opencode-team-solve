@@ -61,10 +61,28 @@ describe("acquireWorktreeLock", () => {
     lock.release();
   });
 
-  it("steals a lock whose heartbeat is stale", async () => {
+  it("never steals from a live owner, even when its heartbeat expired", async () => {
+    const root = tmpRoot();
+    const holder = await acquireWorktreeLock(root, "first", { pollMs: 5 });
+    // age the heartbeat well past the stale threshold; the owner pid is alive
+    const hb = join(root, ".lock", "heartbeat");
+    const old = new Date(Date.now() - 120_000);
+    utimesSync(hb, old, old);
+    await expect(acquireWorktreeLock(root, "second", { pollMs: 5, staleMs: 1000, timeoutMs: 60 })).rejects.toBeInstanceOf(
+      LockTimeoutError
+    );
+    expect(lockHolder(root)?.run).toBe("first");
+    expect(lockHolder(root, 1000)?.run).toBe("first");
+    holder.release();
+    const next = await acquireWorktreeLock(root, "second", { pollMs: 5, staleMs: 1000 });
+    expect(lockHolder(root)?.run).toBe("second");
+    next.release();
+  });
+
+  it("steals a lock with an unreadable owner once its heartbeat is stale", async () => {
     const root = tmpRoot();
     mkdirSync(join(root, ".lock"));
-    writeFileSync(join(root, ".lock", "owner.json"), JSON.stringify({ run: "stale", pid: process.pid, at: Date.now() }));
+    writeFileSync(join(root, ".lock", "owner.json"), "{not json");
     const hb = join(root, ".lock", "heartbeat");
     writeFileSync(hb, "0");
     const old = new Date(Date.now() - 120_000);

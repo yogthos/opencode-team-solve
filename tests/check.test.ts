@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseFailures, runBaseline, runCheck } from "../src/team/check.js";
+import { parseFailures, proveReproduction, runBaseline, runCheck } from "../src/team/check.js";
 import { captureBase } from "../src/team/snapshot.js";
 import { git } from "../src/team/git.js";
 import { parseTask } from "../src/team/task.js";
@@ -270,6 +270,61 @@ describe("runCheck — processes, cancellation and scope", () => {
     expect(r.status).toBe(3);
     expect(r.kind).toBe("judge");
     expect(r.log).toContain("fixes none of its failures");
+  });
+});
+
+describe("proveReproduction", () => {
+  it("proves a genuine nonzero exit, and records it", async () => {
+    const cwd = tmpRepo();
+    const runDir = join(cwd, RUNS, "r1");
+    mkdirSync(runDir, { recursive: true });
+    const repro = join(runDir, "repro");
+    writeFileSync(repro, "#!/usr/bin/env bash\nexit 3\n");
+    chmodSync(repro, 0o755);
+    const r = await proveReproduction({ runDir, cleanTree: cwd, timeoutMs: 5000 });
+    expect(r.proven).toBe(true);
+    expect(r.status).toBe(3);
+    expect(readFileSync(join(runDir, "repro-baseline-status.txt"), "utf8").trim()).toBe("3");
+  });
+
+  it("does not accept a reproduction that only times out as proof", async () => {
+    const cwd = tmpRepo();
+    const runDir = join(cwd, RUNS, "r1");
+    mkdirSync(runDir, { recursive: true });
+    const repro = join(runDir, "repro");
+    writeFileSync(repro, "#!/usr/bin/env bash\nsleep 5\n");
+    chmodSync(repro, 0o755);
+    const started = Date.now();
+    const r = await proveReproduction({ runDir, cleanTree: cwd, timeoutMs: 100 });
+    expect(Date.now() - started).toBeLessThan(2500);
+    expect(r.proven).toBe(false);
+    expect(r.error).toContain("timed out");
+    expect(readFileSync(join(runDir, "repro-baseline-status.txt"), "utf8").trim()).toBe("none");
+  });
+
+  it("does not accept a spawn failure (missing interpreter) as proof", async () => {
+    const cwd = tmpRepo();
+    const runDir = join(cwd, RUNS, "r1");
+    mkdirSync(runDir, { recursive: true });
+    const repro = join(runDir, "repro");
+    writeFileSync(repro, "#!/nonexistent/interpreter\nexit 1\n");
+    chmodSync(repro, 0o755);
+    const r = await proveReproduction({ runDir, cleanTree: cwd, timeoutMs: 5000 });
+    expect(r.proven).toBe(false);
+    expect(r.error).toContain("could not run");
+    expect(readFileSync(join(runDir, "repro-baseline-status.txt"), "utf8").trim()).toBe("none");
+  });
+});
+
+describe("runCheck — timeouts are terminal", () => {
+  it("a timed-out Check that also failed at baseline stays a failure, never a judge decision", async () => {
+    const { runDir, run } = setup("`sleep 5`");
+    writeFileSync(join(runDir, "baseline-status.txt"), "1\n");
+    writeFileSync(join(runDir, "baseline-check.log"), "check: x\nFAILED tests/test_a.py::test_one - x\n1 failed in 0.1s\n");
+    const r = await run({ timeoutMs: 120 });
+    expect(r.status).toBe(1);
+    expect(r.kind).toBe("command");
+    expect(r.log).toContain("timed out");
   });
 });
 

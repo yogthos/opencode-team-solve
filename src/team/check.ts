@@ -125,6 +125,13 @@ export interface ProcResult {
   output: string;
   timedOut: boolean;
   aborted: boolean;
+  /** The process's own exit code, or null when it never exited on its own (spawn error, signal, timeout). */
+  exitCode: number | null;
+  /** Spawn/exec failure (missing interpreter, EACCES, ...). */
+  error?: string;
+  signal?: string | null;
+  /** stdout only (the merged log is `output`). */
+  stdout: string;
 }
 
 const OUTPUT_CAP = 8 * 1024 * 1024;
@@ -145,14 +152,19 @@ export function runProcess(
         stdio: ["pipe", "pipe", "pipe"],
       });
     } catch (e) {
-      resolve({ status: 1, output: `\n<cannot run ${exe}: ${e instanceof Error ? e.message : String(e)}>\n`, timedOut: false, aborted: false });
+      const msg = e instanceof Error ? e.message : String(e);
+      resolve({ status: 1, output: `\n<cannot run ${exe}: ${msg}>\n`, timedOut: false, aborted: false, exitCode: null, error: msg, stdout: "" });
       return;
     }
     let output = "";
+    let stdout = "";
     const append = (chunk: Buffer): void => {
       if (output.length < OUTPUT_CAP) output += chunk.toString("utf8");
     };
-    child.stdout?.on("data", append);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      append(chunk);
+      if (stdout.length < OUTPUT_CAP) stdout += chunk.toString("utf8");
+    });
     child.stderr?.on("data", append);
     try {
       if (opts.input !== undefined) child.stdin?.end(opts.input);
@@ -184,13 +196,27 @@ export function runProcess(
       aborted = true;
       terminate();
     };
+    let exitCode: number | null = null;
+    let signal: string | null = null;
+    let spawnError: string | undefined;
     const finish = (status: number): void => {
       if (done) return;
       done = true;
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
       opts.signal?.removeEventListener("abort", onAbort);
-      resolve({ status, output, timedOut, aborted });
+      // A process cut by timeout/abort or that never spawned has no genuine exit code.
+      const genuine = !timedOut && !aborted && spawnError === undefined && exitCode !== null && signal === null;
+      resolve({
+        status,
+        output,
+        stdout,
+        timedOut,
+        aborted,
+        exitCode: genuine ? exitCode : null,
+        ...(spawnError !== undefined ? { error: spawnError } : {}),
+        signal,
+      });
     };
     const timer = setTimeout(() => {
       timedOut = true;
@@ -201,10 +227,15 @@ export function runProcess(
       if (opts.signal.aborted) onAbort();
     }
     child.on("error", (e: Error) => {
+      spawnError = e.message;
       output += `\n<cannot run ${exe}: ${e.message}>\n`;
       finish(1);
     });
-    child.on("close", (code) => finish(code ?? 1));
+    child.on("close", (code, sig) => {
+      exitCode = code;
+      signal = sig;
+      finish(code ?? 1);
+    });
   });
 }
 
@@ -258,7 +289,7 @@ async function runSamples(
       return { status: 1, log, aborted: true };
     }
     const expected = readFileSync(expectedPath, "utf8");
-    const got = r.output;
+    const got = r.stdout;
     if (r.status === 0 && got === expected) {
       log += `PASS tests/${name}\n`;
     } else if (r.timedOut) {
@@ -312,6 +343,11 @@ export async function runCheck(opts: RunCheckOpts): Promise<CheckRun> {
       status = 1;
     } else if (r.status === 0 && !r.timedOut) {
       status = 0;
+    } else if (r.timedOut) {
+      // A timeout is the Check failing, full stop: it never enters the
+      // baseline comparison and never hands the decision to the judge.
+      log += describeResult(r, opts.timeoutMs);
+      status = 1;
     } else if (readTrim(join(runDir, "baseline-status.txt")) === "1") {
       log += describeResult(r, opts.timeoutMs);
       const baselineLog = readTrim(join(runDir, "baseline-check.log"));
@@ -477,13 +513,27 @@ export async function proveReproduction(opts: {
   cleanTree: string;
   timeoutMs: number;
   signal?: AbortSignal;
-}): Promise<{ proven: boolean; status: number; output: string }> {
+}): Promise<{ proven: boolean; status: number; output: string; error?: string }> {
   const repro = join(opts.runDir, "repro");
   if (!existsSync(repro)) return { proven: false, status: 0, output: "no repro file" };
   const r = await runProcess(repro, [], { cwd: opts.cleanTree, timeoutMs: opts.timeoutMs, signal: opts.signal });
   const output = `${r.output}${describeResult(r, opts.timeoutMs)}`;
   writeFileSync(join(opts.runDir, "repro-baseline.log"), output);
-  const status = r.aborted || r.timedOut ? 1 : r.status;
-  writeFileSync(join(opts.runDir, "repro-baseline-status.txt"), `${status}\n`);
-  return { proven: status !== 0 && !r.aborted, status, output };
+  // A valid proof is a genuine executed non-zero exit: not a timeout, not an
+  // abort, not a missing interpreter or spawn failure, not a signal.
+  const genuine = r.exitCode !== null;
+  const proven = genuine && r.exitCode !== 0;
+  const status = r.exitCode ?? 1;
+  if (genuine) writeFileSync(join(opts.runDir, "repro-baseline-status.txt"), `${status}\n`);
+  else writeFileSync(join(opts.runDir, "repro-baseline-status.txt"), "none\n");
+  const reason = r.timedOut
+    ? "timed out"
+    : r.aborted
+      ? "cancelled"
+      : r.error
+        ? `could not run: ${r.error}`
+        : r.signal
+          ? `killed by ${r.signal}`
+          : undefined;
+  return { proven, status, output, ...(reason ? { error: reason } : {}) };
 }

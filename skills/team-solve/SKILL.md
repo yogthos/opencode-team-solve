@@ -37,9 +37,15 @@ phase before each action, and `team_run step resume` continues a stalled run.
   Check + review PASS + a deliverable on disk. A no-change run passes only when
   the judge says no change was needed. `none` (narration, failure, token cutoff)
   is never PASS.
-- **One run mutates a working tree at a time** (worktree lock): a second run
-  waits for the tree. `team_cancel` aborts the active run's controller and
-  interrupts its role sessions; cancelled runs stay cancelled.
+- **One run mutates a working tree at a time** (worktree lock; a live owner is
+  never displaced): a second run waits for the tree and reloads state after
+  acquiring it. `team_cancel` aborts a local run at once and writes a
+  `cancel-request` file for a run held by another OpenCode process (its watcher
+  aborts it); cancelled runs stay cancelled, `resume` continues a stalled one.
+- **A timeout fails the Check** (never a judge decision), and a reproduction is
+  proven only by a genuine executed non-zero exit (not a timeout, abort, signal
+  or spawn failure). A token-cutoff (`finish: length`) turn is never accepted
+  for any role.
 - **Reviewer and judge** are separate fresh calls that see evidence, not the
   team's chat. The judge has seen none of the team's reasoning.
 - **Keep-best:** every tree that passed the Check is saved as `best.patch`; if

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, lstatSync, mkdtempSync, mkdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, utimesSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -134,6 +134,73 @@ describe("captureBase + computeChanges", () => {
     expect(restorePatch(cwd, runDir, "best", RUNS)).toBe(true);
     expect(readFileSync(join(cwd, "scratch.txt"), "utf8")).toBe("one\ntwo\nthree\n");
     expect(existsSync(join(cwd, "gone.txt"))).toBe(false);
+  });
+
+  it("reports a mode-only change on a pre-existing untracked file and restores the mode", () => {
+    const cwd = tmpRepo();
+    writeFileSync(join(cwd, "tool.sh"), "#!/bin/sh\n");
+    chmodSync(join(cwd, "tool.sh"), 0o644);
+    const runDir = join(cwd, RUNS, "r1");
+    mkdirSync(runDir, { recursive: true });
+    captureBase(cwd, runDir, RUNS);
+    chmodSync(join(cwd, "tool.sh"), 0o755);
+    const { changed, diff } = computeChanges(cwd, runDir, RUNS);
+    expect(changed).toEqual([{ path: "tool.sh", added: 0, removed: 0 }]);
+    expect(diff).toContain("old mode 100644");
+    expect(diff).toContain("new mode 100755");
+    resetToBase(cwd, runDir, RUNS);
+    expect(lstatSync(join(cwd, "tool.sh")).mode & 0o777).toBe(0o644);
+    // and a saved patch re-applies the mode change
+    chmodSync(join(cwd, "tool.sh"), 0o755);
+    savePatch(cwd, runDir, "mode", RUNS);
+    resetToBase(cwd, runDir, RUNS);
+    expect(restorePatch(cwd, runDir, "mode", RUNS)).toBe(true);
+    // git apply masks modes with the umask; the executable bit is what carries over
+    expect(lstatSync(join(cwd, "tool.sh")).mode & 0o111).not.toBe(0);
+  });
+
+  it("tracks a pre-existing untracked symlink by target: retargeted, deleted, restored", () => {
+    const cwd = tmpRepo();
+    writeFileSync(join(cwd, "real-a"), "a\n");
+    writeFileSync(join(cwd, "real-b"), "b\n");
+    symlinkSync("real-a", join(cwd, "current"));
+    const runDir = join(cwd, RUNS, "r1");
+    mkdirSync(runDir, { recursive: true });
+    captureBase(cwd, runDir, RUNS);
+    // unchanged symlink: not a change
+    expect(computeChanges(cwd, runDir, RUNS).changed).toEqual([]);
+    // retargeted: reported with a 120000 diff
+    rmSync(join(cwd, "current"));
+    symlinkSync("real-b", join(cwd, "current"));
+    const r1 = computeChanges(cwd, runDir, RUNS);
+    expect(r1.changed.map((c) => c.path)).toEqual(["current"]);
+    expect(r1.diff).toContain("120000");
+    expect(r1.diff).toContain("-real-a");
+    expect(r1.diff).toContain("+real-b");
+    savePatch(cwd, runDir, "sym", RUNS);
+    resetToBase(cwd, runDir, RUNS);
+    expect(readlinkSync(join(cwd, "current"))).toBe("real-a");
+    expect(restorePatch(cwd, runDir, "sym", RUNS)).toBe(true);
+    expect(readlinkSync(join(cwd, "current"))).toBe("real-b");
+    // deleted symlink: reported, reset recreates it
+    rmSync(join(cwd, "current"));
+    const r2 = computeChanges(cwd, runDir, RUNS);
+    expect(r2.changed).toEqual([{ path: "current", added: 0, removed: 1 }]);
+    expect(r2.diff).toContain("deleted file mode 120000");
+    resetToBase(cwd, runDir, RUNS);
+    expect(readlinkSync(join(cwd, "current"))).toBe("real-a");
+  });
+
+  it("reports a pre-existing untracked file replaced by a symlink", () => {
+    const cwd = tmpRepo();
+    writeFileSync(join(cwd, "thing"), "content\n");
+    const runDir = join(cwd, RUNS, "r1");
+    mkdirSync(runDir, { recursive: true });
+    captureBase(cwd, runDir, RUNS);
+    rmSync(join(cwd, "thing"));
+    symlinkSync("a.txt", join(cwd, "thing"));
+    const { changed } = computeChanges(cwd, runDir, RUNS);
+    expect(changed.map((c) => c.path)).toEqual(["thing"]);
   });
 
   it("leaves the current work in place when the patch to restore does not apply", () => {
