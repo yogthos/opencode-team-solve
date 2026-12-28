@@ -35,16 +35,16 @@ afterEach(() => {
   }
 });
 
-function taskMd(check: string): string {
-  return `# Task\n\n## Prompt\n\nDo it.\n\n## Deliverable\n\nchanges\n\n## Check\n\n${check}\n\n## Scope\n\n\`.\`\n\n## Done when\n\nIt works.\n`;
+function taskMd(check: string, scope = "`.`"): string {
+  return `# Task\n\n## Prompt\n\nDo it.\n\n## Deliverable\n\nchanges\n\n## Check\n\n${check}\n\n## Scope\n\n${scope}\n\n## Done when\n\nIt works.\n`;
 }
 
-function setup(check: string, opts?: { hasSamples?: boolean }) {
+function setup(check: string, opts?: { hasSamples?: boolean; scope?: string }) {
   const cwd = tmpRepo();
   const runDir = join(cwd, RUNS, "r1");
   mkdirSync(runDir, { recursive: true });
   captureBase(cwd, runDir, RUNS);
-  const md = taskMd(check);
+  const md = taskMd(check, opts?.scope);
   writeFileSync(join(runDir, "task.md"), md);
   const run = (extra = {}) =>
     runCheck({
@@ -62,7 +62,7 @@ function setup(check: string, opts?: { hasSamples?: boolean }) {
 }
 
 describe("parseFailures", () => {
-  it("reads pytest's FAILED/ERROR lines and closing summary", () => {
+  it("reads pytest's FAILED/ERROR lines and closing summary", async () => {
     const log = `collected 3 items\n
 FAILED tests/test_a.py::test_one - assert 1 == 2
 ERROR tests/test_b.py::test_setup - boom
@@ -71,12 +71,12 @@ ERROR tests/test_b.py::test_setup - boom
     expect(parseFailures(log)).toEqual(["tests/test_a.py::test_one", "tests/test_b.py::test_setup"]);
   });
 
-  it("returns null when pytest's count does not match its listed failures", () => {
+  it("returns null when pytest's count does not match its listed failures", async () => {
     const log = `FAILED tests/test_a.py::test_one - assert\n3 failed, 1 passed in 0.4s\n`;
     expect(parseFailures(log)).toBeNull();
   });
 
-  it("reads unittest/Django failures and their summary", () => {
+  it("reads unittest/Django failures and their summary", async () => {
     const log = `test_x (mod.Class) ... FAIL
 FAIL: test_x (mod.Class)
 Ran 2 tests in 0.3s
@@ -87,7 +87,7 @@ FAILED (failures=1)
     expect(parseFailures(`Ran 2 tests in 0.3s\n\nOK\n`)).toBeNull(); // a finished run that lists none
   });
 
-  it("reads go test --- FAIL lines and failed packages", () => {
+  it("reads go test --- FAIL lines and failed packages", async () => {
     const log = `=== RUN   TestAdd
 --- FAIL: TestAdd (0.00s)
 --- FAIL: TestSub (0.00s)
@@ -96,17 +96,17 @@ FAIL\texample.com/pkg\t0.03s
     expect(parseFailures(log)).toEqual(["TestAdd", "TestSub", "package example.com/pkg"]);
   });
 
-  it("returns null for a log that lists no tests at all", () => {
+  it("returns null for a log that lists no tests at all", async () => {
     expect(parseFailures("ok\n")).toBeNull();
     expect(parseFailures("command not found")).toBeNull();
   });
 });
 
 describe("runCheck", () => {
-  it("runs a command Check and records the status", () => {
+  it("runs a command Check and records the status", async () => {
     const { runDir, run, cwd } = setup("`test -f a.txt`");
     writeFileSync(join(cwd, "a.txt"), "one\nchanged\n");
-    const r = run();
+    const r = await run();
     expect(r.kind).toBe("command");
     expect(r.status).toBe(0);
     expect(r.log).toContain("check: test -f a.txt");
@@ -114,14 +114,14 @@ describe("runCheck", () => {
     expect(readFileSync(join(runDir, "check-kind.txt"), "utf8").trim()).toBe("command");
   });
 
-  it("fails a command Check that exits non-zero", () => {
+  it("fails a command Check that exits non-zero", async () => {
     const { run } = setup("`test -f missing.txt`");
-    const r = run();
+    const r = await run();
     expect(r.status).toBe(1);
     expect(r.kind).toBe("command");
   });
 
-  it("passes when the change fixes a pre-existing failure and adds none", () => {
+  it("passes when the change fixes a pre-existing failure and adds none", async () => {
     const { runDir, run, cwd } = setup("`cat failing.log; exit 1`");
     writeFileSync(
       join(runDir, "baseline-status.txt"),
@@ -132,34 +132,34 @@ describe("runCheck", () => {
       "check: x\nFAILED tests/test_a.py::test_one - x\nFAILED tests/test_env.py::test_env - machine\n2 failed in 0.1s\n"
     );
     writeFileSync(join(cwd, "failing.log"), "FAILED tests/test_env.py::test_env - machine\n1 failed in 0.1s\n");
-    const r = run();
+    const r = await run();
     expect(r.status).toBe(0);
     expect(r.log).toContain("this change fixes");
     expect(r.log).toContain("tests/test_a.py::test_one");
   });
 
-  it("fails when the same test fails and no file of the Scope changed", () => {
+  it("fails when the same test fails and no file of the Scope changed", async () => {
     const { runDir, run, cwd } = setup("`cat failing.log; exit 1`");
     writeFileSync(join(runDir, "baseline-status.txt"), "1\n");
     writeFileSync(join(runDir, "baseline-check.log"), "check: x\nFAILED tests/test_a.py::test_one - x\n1 failed in 0.1s\n");
     writeFileSync(join(cwd, "failing.log"), "FAILED tests/test_a.py::test_one - x\n1 failed in 0.1s\n");
-    const r = run();
+    const r = await run();
     expect(r.status).toBe(1);
     expect(r.log).toContain("did nothing it can see");
   });
 
-  it("leaves the decision to the judge when the same test fails but the change touched files in scope", () => {
+  it("leaves the decision to the judge when the same test fails but the change touched files in scope", async () => {
     const { runDir, run, cwd } = setup("`cat failing.log; exit 1`");
     writeFileSync(join(runDir, "baseline-status.txt"), "1\n");
     writeFileSync(join(runDir, "baseline-check.log"), "check: x\nFAILED tests/test_a.py::test_one - x\n1 failed in 0.1s\n");
     writeFileSync(join(cwd, "failing.log"), "FAILED tests/test_a.py::test_one - x\n1 failed in 0.1s\n");
-    const r = run({ changed: [{ added: 2, removed: 0, path: "a.txt" }], isTrackedAtBase: () => true });
+    const r = await run({ changed: [{ added: 2, removed: 0, path: "a.txt" }], isTrackedAtBase: () => true });
     expect(r.status).toBe(3);
     expect(r.kind).toBe("judge");
     expect(r.log).toContain("fixes none of its failures");
   });
 
-  it("fails when the change adds a new failing test to a failing baseline", () => {
+  it("fails when the change adds a new failing test to a failing baseline", async () => {
     const { runDir, run, cwd } = setup("`cat failing.log; exit 1`");
     writeFileSync(join(runDir, "baseline-status.txt"), "1\n");
     writeFileSync(join(runDir, "baseline-check.log"), "check: x\nFAILED tests/test_a.py::test_one - x\n1 failed in 0.1s\n");
@@ -167,73 +167,114 @@ describe("runCheck", () => {
       join(cwd, "failing.log"),
       "FAILED tests/test_a.py::test_one - x\nFAILED tests/test_a.py::test_two - y\n2 failed in 0.1s\n"
     );
-    const r = run();
+    const r = await run();
     expect(r.status).toBe(1);
     expect(r.log).toContain("tests/test_a.py::test_two");
   });
 
-  it("leaves the decision to the judge when the baseline fails and the log names no tests", () => {
+  it("leaves the decision to the judge when the baseline fails and the log names no tests", async () => {
     const { runDir, run, cwd } = setup("`echo broken; exit 1`");
     writeFileSync(join(runDir, "baseline-status.txt"), "1\n");
     writeFileSync(join(runDir, "baseline-check.log"), "check: x\nsomething else broke\n");
     writeFileSync(join(cwd, "a.txt"), "changed\n");
-    const r = run({ changed: [{ added: 1, removed: 0, path: "a.txt" }], isTrackedAtBase: () => true });
+    const r = await run({ changed: [{ added: 1, removed: 0, path: "a.txt" }], isTrackedAtBase: () => true });
     expect(r.status).toBe(3);
     expect(r.kind).toBe("judge");
   });
 
-  it("runs nothing for a judge Check", () => {
+  it("runs nothing for a judge Check", async () => {
     const { run } = setup("judge");
-    const r = run();
+    const r = await run();
     expect(r.kind).toBe("judge");
     expect(r.status).toBe(3);
   });
 
-  it("runs the samples when tests/N.in exist and the Check says samples", () => {
+  it("runs the samples when tests/N.in exist and the Check says samples", async () => {
     const { cwd, run } = setup("samples");
     mkdirSync(join(cwd, "tests"));
     writeFileSync(join(cwd, "tests", "1.in"), "2\n");
     writeFileSync(join(cwd, "tests", "1.out"), "4\n");
     writeFileSync(join(cwd, "solution.py"), "import sys\nprint(int(sys.stdin.read()) * 2)\n");
-    const r = run();
+    const r = await run();
     expect(r.kind).toBe("samples");
     expect(r.status).toBe(0);
     expect(r.log).toContain("PASS tests/1.in");
 
     writeFileSync(join(cwd, "solution.py"), "print(0)\n");
-    const bad = run();
+    const bad = await run();
     expect(bad.status).toBe(1);
     expect(bad.log).toContain("FAIL tests/1.in: output differs");
   });
 
-  it("runs the reproduction beside the command when one was proven to fail at baseline", () => {
+  it("runs the reproduction beside the command when one was proven to fail at baseline", async () => {
     const { cwd, runDir, run } = setup("`test -f a.txt` and the reproduce script");
     const repro = join(runDir, "repro");
     writeFileSync(repro, "#!/usr/bin/env bash\ntest -f fixed.txt\n");
     chmodSync(repro, 0o755);
     writeFileSync(join(runDir, "repro-baseline-status.txt"), "1\n");
-    const r = run();
+    const r = await run();
     expect(r.kind).toBe("command+repro");
     expect(r.status).toBe(1);
     expect(r.parts.find((p) => p[0] === "repro")?.[1]).toBe(1);
 
     writeFileSync(join(cwd, "fixed.txt"), "yes\n");
-    const fixed = run();
+    const fixed = await run();
     expect(fixed.status).toBe(0);
   });
 
-  it("ignores a reproduction that was not proven to fail on the tree as found", () => {
+  it("ignores a reproduction that was not proven to fail on the tree as found", async () => {
     const { runDir, run } = setup("`test -f a.txt` and the reproduce script");
     writeFileSync(join(runDir, "repro"), "#!/usr/bin/env bash\nexit 1\n");
     writeFileSync(join(runDir, "repro-baseline-status.txt"), "0\n");
-    const r = run();
+    const r = await run();
     expect(r.kind).toBe("command");
     expect(r.status).toBe(0);
   });
 });
 
+describe("runCheck — processes, cancellation and scope", () => {
+  it("aborts an in-flight Check, kills its process group, and returns quickly", async () => {
+    const { run } = setup("`sleep 5`");
+    const controller = new AbortController();
+    const started = Date.now();
+    const pending = run({ signal: controller.signal });
+    setTimeout(() => controller.abort(), 80);
+    const r = await pending;
+    expect(Date.now() - started).toBeLessThan(2500);
+    expect(r.cancelled).toBe(true);
+    expect(r.status).toBe(1);
+    expect(r.log).toContain("<cancelled>");
+  });
+
+  it("times out a Check by killing its process group, not just the shell", async () => {
+    const { run } = setup("`sleep 5`");
+    const started = Date.now();
+    const r = await run({ timeoutMs: 120 });
+    expect(Date.now() - started).toBeLessThan(2500);
+    expect(r.status).toBe(1);
+    expect(r.log).toContain("timed out");
+  });
+
+  it("counts a new file beside a scoped existing file as in scope when classifying a failing baseline", async () => {
+    const { runDir, run, cwd } = setup("`cat failing.log; exit 1`", { scope: "`src/app.ts`" });
+    mkdirSync(join(cwd, "src"));
+    writeFileSync(join(cwd, "src", "app.ts"), "x\n");
+    writeFileSync(join(runDir, "baseline-status.txt"), "1\n");
+    writeFileSync(join(runDir, "baseline-check.log"), "check: x\nFAILED tests/test_a.py::test_one - x\n1 failed in 0.1s\n");
+    writeFileSync(join(cwd, "failing.log"), "FAILED tests/test_a.py::test_one - x\n1 failed in 0.1s\n");
+    const r = await run({
+      changed: [{ added: 3, removed: 0, path: "src/app.test.ts" }],
+      isTrackedAtBase: (p: string) => p === "src/app.ts",
+      exists: (p: string) => p === "src/app.ts",
+    });
+    expect(r.status).toBe(3);
+    expect(r.kind).toBe("judge");
+    expect(r.log).toContain("fixes none of its failures");
+  });
+});
+
 describe("runBaseline", () => {
-  it("runs the Check on a clean copy of the base commit", () => {
+  it("runs the Check on a clean copy of the base commit", async () => {
     const cwd = tmpRepo();
     const runDir = join(cwd, RUNS, "r1");
     mkdirSync(runDir, { recursive: true });
@@ -242,18 +283,18 @@ describe("runBaseline", () => {
     writeFileSync(join(cwd, "new-only.txt"), "x\n");
     writeFileSync(join(cwd, "a.txt"), "one\ntwo\n");
     const md = taskMd("`test -f new-only.txt`");
-    const r = runBaseline({ cwd, runDir, taskMd: md, timeoutMs: 20_000 });
+    const r = await runBaseline({ cwd, runDir, taskMd: md, timeoutMs: 20_000 });
     expect(r?.status).toBe(1); // new-only.txt is not in the base commit
     expect(readFileSync(join(runDir, "baseline-status.txt"), "utf8").trim()).toBe("1");
     const md2 = taskMd("`test -f a.txt`");
-    expect(runBaseline({ cwd, runDir, taskMd: md2, timeoutMs: 20_000 })?.status).toBe(0);
+    expect((await runBaseline({ cwd, runDir, taskMd: md2, timeoutMs: 20_000 }))?.status).toBe(0);
   });
 
-  it("returns null outside git", () => {
+  it("returns null outside git", async () => {
     const plain = mkdtempSync(join(tmpdir(), "ts-plain-"));
     dirs.push(plain);
     const runDir = join(plain, RUNS, "r1");
     mkdirSync(runDir, { recursive: true });
-    expect(runBaseline({ cwd: plain, runDir, taskMd: taskMd("judge"), timeoutMs: 1000 })).toBeNull();
+    expect(await runBaseline({ cwd: plain, runDir, taskMd: taskMd("judge"), timeoutMs: 1000 })).toBeNull();
   });
 });

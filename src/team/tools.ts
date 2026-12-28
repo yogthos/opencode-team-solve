@@ -3,7 +3,7 @@
 // loop; team_run runs one step on an existing run; team_status reads; team_cancel
 // stops active role sessions.
 
-import { cancelRun, runStep, solveTask, statusReport, type StepName, type TeamEnv } from "./loop.js";
+import { cancelRun, runStep, solveTask, statusReport, STEP_NAMES, type StepName, type TeamEnv } from "./loop.js";
 
 export interface ToolExecContext {
   sessionID?: string;
@@ -25,7 +25,7 @@ export interface ToolDefinition {
 
 export type EnvFactory = (context: ToolExecContext) => TeamEnv | Promise<TeamEnv>;
 
-export const STEPS: StepName[] = ["plan", "ideate", "solve", "review", "repair", "judge", "verify"];
+export const STEPS: StepName[] = STEP_NAMES;
 
 export const TEAM_SOLVE_DESCRIPTION = `Run the team-solve loop on a task in this project and return the verdict.
 
@@ -33,7 +33,7 @@ The loop: a planner settles task.md (Deliverable, Check, Scope, Done when) and p
 
 Pass the person's request as task, as close to their words as you can keep it, including any check they name. Pass check only when they named a check command the planner might miss; rounds only when they ask for more attempts (0 skips repair); directFirst true to try one solver turn before the team. Blocks until the verdict.`;
 
-export const TEAM_RUN_DESCRIPTION = `Run one step of an existing team-solve run. step is one of: plan (planner fills task.md/plan.md/notes.md), ideate (context + two proposals), solve (solver turn + Check), review (reviewer verdict on the current change), repair (repairer turn + Check), judge (judge verdict), verify (final Check + verdict). feedback is recorded in the run's notes.md as ## Feedback and shown to the role.`;
+export const TEAM_RUN_DESCRIPTION = `Run one step of an existing team-solve run. step is one of: plan (planner fills task.md/plan.md/notes.md, then baseline), reproduce (fresh reproducer writes and proves the repro the Check asks for), ideate (context + two proposals), solve (solver turn + Check), review (reviewer verdict on the current change), repair (repairer turn + Check), finalize (one fresh definitive solver turn + Check), judge (judge verdict), verify (final Check + verdict), resume (continue a stalled/failed run from its recorded phase). feedback is recorded in the run's notes.md as ## Feedback and shown to the role.`;
 
 export const TEAM_STATUS_DESCRIPTION = `Show a team-solve run's state (verdict, Check, review, judge, steps, costs) and its folder. Omit run to list the project's recent runs.`;
 

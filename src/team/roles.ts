@@ -5,7 +5,7 @@
 // their prompt and answer — an agent ideator with tools did the task itself
 // instead of proposing.
 
-export type RoleId = "planner" | "ideator-a" | "ideator-b" | "solver" | "reviewer" | "repairer" | "judge";
+export type RoleId = "planner" | "ideator-a" | "ideator-b" | "solver" | "reviewer" | "repairer" | "judge" | "reproducer";
 
 export const ARCHITECT_AGENT_ID = "architect";
 
@@ -42,6 +42,7 @@ export const ROLES: Record<RoleId, RoleSpec> = {
   reviewer: { id: "reviewer", agentId: "team-reviewer", title: "Reviewer", color: "#bb9af7", temperature: 0.2, tools: "none" },
   repairer: { id: "repairer", agentId: "team-repairer", title: "Repairer", color: "#f7768e", temperature: 0.2, tools: "full" },
   judge: { id: "judge", agentId: "team-judge", title: "Judge", color: "#c0caf5", temperature: 0.2, tools: "none" },
+  reproducer: { id: "reproducer", agentId: "team-reproducer", title: "Reproducer", color: "#ff9e64", temperature: 0.2, tools: "full" },
 };
 
 export const ROLE_IDS = Object.keys(ROLES) as RoleId[];

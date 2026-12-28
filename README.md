@@ -57,15 +57,20 @@ work always goes through the team.
 | tool | what it does |
 |---|---|
 | `team_solve({ task, check?, scope?, rounds?, directFirst? })` | Runs the whole loop and returns the verdict, Check result, files changed, findings and the run folder. Blocks until the verdict. |
-| `team_run({ run, step, feedback? })` | One step of an existing run: `plan`, `ideate`, `solve`, `review`, `repair`, `judge`, `verify`. `feedback` is appended to `notes.md` and shown to the role. |
+| `team_run({ run, step, feedback? })` | One step of an existing run: `plan`, `reproduce`, `ideate`, `solve`, `review`, `repair`, `finalize`, `judge`, `verify`, `resume` (continue a stalled/failed run from its recorded phase). `feedback` is appended to `notes.md` and shown to the role. |
 | `team_status({ run? })` | One run's state (verdict, Check, review, judge, steps, cost) or the recent runs. |
 | `team_cancel({ run? })` | Interrupts active role sessions. |
 
 ## The loop
 
 ```
-plan → settle → baseline → ideate A ‖ B → solve → check → (review → repair → check)* → judge → verify
+plan → baseline → [reproduce] → [direct solve → check] → ideate A ‖ B → solve → check
+     → (review → repair → check)* → [finalize → check → review] → judge → verify
 ```
+
+The run is a resumable phase machine: `state.json` records the next phase before
+each action, so a crashed or cancelled run resumes from where it stopped
+(`team_run({ run, step: "resume" })`).
 
 | role | tools | session | what it does |
 |---|---|---|---|
@@ -77,6 +82,7 @@ plan → settle → baseline → ideate A ‖ B → solve → check → (review 
 | **reviewer** | none | fresh child | reads `task.md` + the diff + the Check log + the Scope report → `verdict: PASS\|FAIL` + repair instructions |
 | **repairer** | full, minus `subagent` | fresh child per round | fixes what the review failed; round ≥ 2 says to switch approach if the Check keeps failing |
 | **judge** | none | fresh child, saw none of the reasoning | decides fit to the Prompt: `verdict: PASS\|FAIL` |
+| **reproducer** | full, minus `subagent` | fresh child (only when the Check says `reproduce`) | writes `<run>/repro`; the harness proves it fails on a clean copy of the tree as found |
 
 Everything else is harness code, not model calls: the Check, the Scope report,
 the baseline, the round budget, the no-progress guard, keep-best, the verdict.
@@ -117,24 +123,70 @@ prompt names, else `.`), so a run never stalls on its plan.
 
 ### Guards
 
-- **Round budget**: `rounds` repair rounds (default 2, max 10); `0` means one
-  solve and no repair.
+- **Repair budget**: `rounds` repair rounds after the first solve (default 2,
+  max 10); `0` means one solve and no repair. The count is tracked separately
+  from the tree's round number.
 - **No-progress**: a repair round that changes nothing stops the loop.
+- **Finalize** (GVS5H): when the loop ends without a clean pass (budget spent,
+  no progress, or a failed review), one fresh solver turn tries to produce the
+  definitive deliverable; its tree is checked and reviewed once, then the judge
+  decides.
 - **Keep-best**: every tree that passed the Check is saved as `best.patch`; if a
-  later round breaks it, `verify` puts the last passing tree back and re-judges.
-- **Targets**: a role is done when its file/target is. A turn that ends without
-  it is told what is missing ("not done: …") and gets up to two more tries in
-  the same session. A role that cannot start is recorded and the loop carries
-  on without it.
+  later round breaks it, `verify` puts the last passing tree back (rolling back
+  to the pre-restore tree if the patch does not apply) and re-judges.
+- **Verdict needs affirmative evidence**: a run passes only when the final
+  Check did not fail and either the judge says PASS, or the Check passed with a
+  review PASS and a deliverable on disk. A no-change run passes only on the
+  judge's PASS ("no change was needed"). A review or judge that gave no valid
+  verdict (narrated, failed, or was cut off at the token limit) counts as
+  `none`, never as PASS.
+- **Role outcomes**: a turn that ends `failed`/`unknown`, or a tool-less role
+  cut off at the token limit (`finish: length`), is not accepted; the role is
+  told what is missing and gets up to two more tries in the same session.
+- **Targets**: a role is done when its file/target is. A role that cannot start
+  is recorded and the loop carries on without it. Cost, tokens and duration are
+  summed across all nudged turns.
+- **One run mutates the working tree at a time**: `team_solve`, `team_run` and
+  `resume` take a worktree lock under the runs root (owner file + heartbeat;
+  a dead owner or stale heartbeat is stolen). A second run waits for the tree
+  (cancellable), so concurrent runs never attribute, mix, reset or delete each
+  other's work. Run folders are allocated atomically, and run ids cannot escape
+  the runs root.
+- **Cancellation**: every active run owns an abort controller. `team_cancel`
+  aborts it (including a run still waiting for the lock), interrupts its child
+  sessions, and kills any Check process group through the combined signal; the
+  driver checks cancellation before every phase and the run ends `cancelled`,
+  never continuing to review/judge/verify.
 - **Judged only when needed**: the judge is skipped when the Check passed, no
-  repair ran and the review passed (or when `samples` are the Check).
+  repair ran, the review passed and a deliverable exists (or when `samples` are
+  the Check). With no deliverable the judge must affirm that no change was
+  needed.
 - **Verdict parsing** is deterministic: `verdict: PASS|FAIL` in the first ten
   lines; a reply that narrates instead counts as `none`, not `FAIL`.
 - **directFirst**: `team_solve` with `directFirst: true` (or plugin option)
-  tries one solver turn before ideation; if the Check passes, the ideators and
-  the judge are skipped.
+  tries one solver turn before ideation; if the Check passes, the ideators are
+  skipped.
 - **GVS5H temperatures** by role: planner 0.3, ideators 0.4, solver/repairer/
   reviewer/judge 0.2 (disable with `temperatures: false`).
+
+### Processes and the Check
+
+- Check commands, samples and the reproduction run **asynchronously** in their
+  own process group: a timeout or a cancellation kills the whole group (shell
+  and children), not only the shell, and the event loop stays free to process
+  cancellation. Samples share one overall Check deadline (at most 10 s each).
+- **Reproduction**: when the Check names `reproduce`, a fresh
+  `team-reproducer` writes `<run>/repro` and the harness runs it from the root
+  of a clean copy of the base commit; it must exit non-zero there. A
+  reproduction that passes on the untouched tree is rejected ("reproduces
+  nothing"), nudged twice, and if still unproven the Check runs without it.
+- **Baseline and Scope**: the Check first runs on a clean copy of the base
+  commit. When it already fails there, only the failing tests the change makes
+  fail count against it; pre-existing failures it fixes count for it; the same
+  failures with no in-scope file changed mean the change did nothing; the same
+  failures with a real change in scope leave the decision to the judge.
+  "In scope" uses the same rule as the Scope report (a new file beside a scoped
+  existing file counts as inside).
 
 ### What a run leaves
 
@@ -142,19 +194,27 @@ prompt names, else `.`), so a run never stalls on its plan.
 the folder is excluded from every diff — it is never part of the change):
 
 ```
-task.md plan.md notes.md context.md
+task.md plan.md notes.md context.md prompt.md
 proposal-a.md proposal-b.md
-changes.diff round-N-check.log round-N-status.txt
+repro (executable, when the Check says reproduce)  repro-baseline.log  repro-baseline-status.txt
+changes.diff round-N-check.log round-N-status.txt round-0-check.log
 review.md repair.md verdict.md verdict-line.txt
 baseline-check.log test-output.log test-status.txt check-kind.txt
-best.patch state.json
+best.patch untracked-base.json untracked-base/<path>
+state.json
 ```
 
-`state.json` is the machine-readable record: every step with role, round,
-session id, status, duration, tokens and cost; the Check; review; judge; best
-tree; verdict. Each role session is a child of the session that called the
-tool, visible in the session tree; roles get their own agent ids (`team-solver`,
-…) and colors.
+`state.json` is the machine-readable record: status, next phase, round, repairs
+run, every step with role/round/session id/status/duration/tokens/cost, the
+Check, review, judge, best tree, verdict. It is written atomically (temp file +
+rename). Files that were already untracked before the run are snapshotted
+(`untracked-base/`) so edits or deletions of them are reported as changes
+without claiming their original content as new work.
+
+Each role session is a child of the session that called the tool, visible in
+the session tree; roles get their own agent ids (`team-solver`, …) and colors.
+Cancelled or stalled runs show that state in `team_status`, which marks a
+`running` run with no live execution as `stalled` and offers `resume`.
 
 ## Configuration
 

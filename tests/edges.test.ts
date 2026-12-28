@@ -46,7 +46,7 @@ function task(check: string, scope = "`.`"): string {
 }
 
 describe("context edges", () => {
-  it("walks a non-git tree for scope . (nested dirs, README, runs dir excluded)", () => {
+  it("walks a non-git tree for scope . (nested dirs, README, runs dir excluded)", async () => {
     const cwd = plainDir();
     mkdirSync(join(cwd, "src", "deep"), { recursive: true });
     writeFileSync(join(cwd, "src", "deep", "x.ts"), "x\n");
@@ -60,7 +60,7 @@ describe("context edges", () => {
     expect(out).not.toContain("secret.md");
   });
 
-  it("notes a scoped path that does not exist yet", () => {
+  it("notes a scoped path that does not exist yet", async () => {
     const cwd = plainDir();
     const runDir = join(cwd, ".runs", "r1");
     mkdirSync(runDir, { recursive: true });
@@ -70,7 +70,7 @@ describe("context edges", () => {
 });
 
 describe("prompt caps", () => {
-  it("truncates a huge diff and check log in the review message", () => {
+  it("truncates a huge diff and check log in the review message", async () => {
     const msg = reviewUserMessage({
       taskMd: "t",
       diff: "d".repeat(70_000),
@@ -83,7 +83,7 @@ describe("prompt caps", () => {
     expect(msg).toContain("1 (the Check FAILED)");
   });
 
-  it("includes the reproduction and the none status in the judge message", () => {
+  it("includes the reproduction and the none status in the judge message", async () => {
     const msg = judgeUserMessage({
       taskMd: "t",
       diff: "",
@@ -97,7 +97,7 @@ describe("prompt caps", () => {
     expect(msg).toContain("(nothing changed)");
   });
 
-  it("adds the switch-approach warning only from repair round 2 and passes feedback", () => {
+  it("adds the switch-approach warning only from repair round 2 and passes feedback", async () => {
     const first = repairUserMessage(".runs/r", 1, 3);
     expect(first).toContain("repair round 1 of 3");
     expect(first).not.toContain("switch to a DIFFERENT approach");
@@ -130,64 +130,64 @@ describe("check edges", () => {
     return { cwd, runDir, run };
   }
 
-  it("times out a Check command and fails it", () => {
+  it("times out a Check command and fails it", async () => {
     const { run } = setup("`sleep 2`");
-    const r = run({ timeoutMs: 80 });
+    const r = await run({ timeoutMs: 80 });
     expect(r.status).toBe(1);
     expect(r.log).toContain("timed out");
   });
 
-  it("fails samples when expected output is missing or no inputs exist", () => {
+  it("fails samples when expected output is missing or no inputs exist", async () => {
     const { cwd, run } = setup("samples");
     mkdirSync(join(cwd, "tests"));
     writeFileSync(join(cwd, "tests", "1.in"), "x\n");
     writeFileSync(join(cwd, "solution.py"), "print('x')\n");
-    let r = run();
+    let r = await run();
     expect(r.status).toBe(1);
     expect(r.log).toContain("missing tests/1.out");
     // with no tests/*.in left, samples has nothing to run and the judge decides
     rmSync(join(cwd, "tests"), { recursive: true, force: true });
     mkdirSync(join(cwd, "tests"));
-    r = run();
+    r = await run();
     expect(r.status).toBe(3);
     expect(r.kind).toBe("judge");
   });
 
-  it("says a reproduction was not proven when no baseline status exists", () => {
+  it("says a reproduction was not proven when no baseline status exists", async () => {
     const { runDir, run } = setup("`test -f a.txt` and reproduce");
     const repro = join(runDir, "repro");
     writeFileSync(repro, "#!/usr/bin/env bash\nexit 1\n");
     chmodSync(repro, 0o755);
-    const r = run();
+    const r = await run();
     expect(r.kind).toBe("command");
     expect(r.log).toContain("no reproduction: none was written");
   });
 
-  it("turns a judge Check with a proven reproduction into kind repro", () => {
+  it("turns a judge Check with a proven reproduction into kind repro", async () => {
     const { runDir, run, cwd } = setup("judge and reproduce");
     const repro = join(runDir, "repro");
     writeFileSync(repro, "#!/usr/bin/env bash\ntest -f fixed.txt\n");
     chmodSync(repro, 0o755);
     writeFileSync(join(runDir, "repro-baseline-status.txt"), "1\n");
     writeFileSync(join(cwd, "fixed.txt"), "ok\n");
-    const r = run();
+    const r = await run();
     expect(r.kind).toBe("repro");
     expect(r.status).toBe(0);
   });
 
-  it("says the change did nothing when an unparseable baseline log repeats with nothing in scope changed", () => {
+  it("says the change did nothing when an unparseable baseline log repeats with nothing in scope changed", async () => {
     const { runDir, run, cwd } = setup("`echo broken; exit 1`");
     writeFileSync(join(runDir, "baseline-status.txt"), "1\n");
     writeFileSync(join(runDir, "baseline-check.log"), "check: x\nbroken\n");
     writeFileSync(join(cwd, "a.txt"), "changed\n");
-    const r = run({ changed: [{ added: 1, removed: 0, path: "out-of-scope.txt" }], scopeSection: "`src/`" });
+    const r = await run({ changed: [{ added: 1, removed: 0, path: "out-of-scope.txt" }], scopeSection: "`src/`" });
     expect(r.status).toBe(1);
     expect(r.log).toContain("did nothing it can see");
   });
 });
 
 describe("snapshot edges", () => {
-  it("reports binary new files and deleted files", () => {
+  it("reports binary new files and deleted files", async () => {
     const cwd = tmpRepo();
     const runDir = join(cwd, RUNS, "r1");
     mkdirSync(runDir, { recursive: true });
@@ -203,7 +203,7 @@ describe("snapshot edges", () => {
     expect(ensureHead(cwd, runDir)).toBeNull();
   });
 
-  it("does nothing outside git: no patches, no reset, no head", () => {
+  it("does nothing outside git: no patches, no reset, no head", async () => {
     const cwd = plainDir();
     const runDir = join(cwd, RUNS, "r1");
     mkdirSync(runDir, { recursive: true });
@@ -248,9 +248,9 @@ describe("tools edges", () => {
       { task: "do it", check: "test -f a.txt", scope: [".", 42], rounds: 0, directFirst: false },
       {}
     );
-    // the check override (`test -f a.txt`) passes on the existing file even though
-    // the silent roles never filled their files; review and judge are none
-    expect(res.metadata!.verdict).toBe("PASS");
+    // the check override (`test -f a.txt`) passes on the existing file, but the
+    // silent roles produced no deliverable and no affirmative verdict: FAIL
+    expect(res.metadata!.verdict).toBe("FAIL");
     const runs = await tools.find((t) => t.name === "team_run")!;
     const status = await tools.find((t) => t.name === "team_status")!;
     const cancel = await tools.find((t) => t.name === "team_cancel")!;

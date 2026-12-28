@@ -13,23 +13,33 @@ you), the hidden role subagents the plugin starts itself (`team-planner`,
 | tool | what it does |
 |---|---|
 | `team_solve({ task, check?, scope?, rounds?, directFirst? })` | Runs the whole loop and returns the verdict, Check result, files changed, findings and the run folder. Blocks until the verdict. |
-| `team_run({ run, step, feedback? })` | Runs one step of an existing run: `plan`, `ideate`, `solve`, `review`, `repair`, `judge`, `verify`. `feedback` is appended to `notes.md` and shown to the role. |
+| `team_run({ run, step, feedback? })` | Runs one step of an existing run: `plan`, `reproduce`, `ideate`, `solve`, `review`, `repair`, `finalize`, `judge`, `verify`, `resume` (continue a stalled/failed run from its recorded phase). `feedback` is appended to `notes.md` and shown to the role. |
 | `team_status({ run? })` | Shows one run's state (verdict, Check, review, judge, steps, cost), or lists recent runs. |
 | `team_cancel({ run? })` | Interrupts active role sessions. |
 
 ## The loop
 
-plan → settle → baseline → ideate A ‖ B → solve → Check → (review → repair →
-Check)×rounds → judge → verify.
+plan → baseline → [reproduce] → [direct solve → Check] → ideate A ‖ B → solve →
+Check → (review → repair → Check)×rounds → [finalize → Check → review] → judge →
+verify. The run is a resumable phase machine; `state.json` records the next
+phase before each action, and `team_run step resume` continues a stalled run.
 
 - **task.md** is the run's contract: Prompt (untouched), Deliverable, Check
   (one command that exits 0 when the work is right; `samples`;
   `judge`; add `reproduce` when the request describes wrong behaviour), Scope
   (backticked paths), Done when.
 - **The Check is ground truth.** When it already fails on the tree as found,
-  only failing tests the change adds count against it; fixing pre-existing
-  failures counts for it; the same failure with a real change in scope goes to
-  the judge. A failed final Check is never reported as done.
+  only failing tests the change makes fail count against it; fixing pre-existing
+  failures counts for it; the same failure with no in-scope change is "did
+  nothing"; the same failure with a real change in scope goes to the judge. A
+  failed final Check is never reported as done.
+- **A verdict needs affirmative evidence**: the judge's PASS, or a passing
+  Check + review PASS + a deliverable on disk. A no-change run passes only when
+  the judge says no change was needed. `none` (narration, failure, token cutoff)
+  is never PASS.
+- **One run mutates a working tree at a time** (worktree lock): a second run
+  waits for the tree. `team_cancel` aborts the active run's controller and
+  interrupts its role sessions; cancelled runs stay cancelled.
 - **Reviewer and judge** are separate fresh calls that see evidence, not the
   team's chat. The judge has seen none of the team's reasoning.
 - **Keep-best:** every tree that passed the Check is saved as `best.patch`; if
@@ -45,5 +55,5 @@ Check)×rounds → judge → verify.
   `feedback` or a new `team_solve`.
 - A run folder lives in `.opencode/team-solve/<run>/` and is never part of the
   change: `task.md`, `plan.md`, `notes.md`, `proposal-a.md`, `proposal-b.md`,
-  `changes.diff`, `round-N-check.log`, `review.md`, `repair.md`, `verdict.md`,
-  `state.json`.
+  `repro`, `changes.diff`, `round-N-check.log`, `review.md`, `repair.md`,
+  `verdict.md`, `state.json`.

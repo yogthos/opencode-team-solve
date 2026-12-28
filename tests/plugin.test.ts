@@ -144,6 +144,7 @@ describe("opencode-team-solve plugin", () => {
       "team-judge",
       "team-planner",
       "team-repairer",
+      "team-reproducer",
       "team-reviewer",
       "team-solver",
     ]);

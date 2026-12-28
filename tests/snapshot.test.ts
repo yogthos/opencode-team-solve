@@ -79,15 +79,72 @@ describe("captureBase + computeChanges", () => {
     expect(readFileSync(join(runDir, "changes.diff"), "utf8")).toBe(diff);
   });
 
-  it("tracks files that were already untracked before the run as outside the change", () => {
+  it("reports an edit to a file that was already untracked as a change, without claiming its original content", () => {
     const cwd = tmpRepo();
     writeFileSync(join(cwd, "scratch.txt"), "pre-existing\n");
     const runDir = join(cwd, RUNS, "r1");
     mkdirSync(runDir, { recursive: true });
     captureBase(cwd, runDir, RUNS);
+    // the snapshot copy and manifest exist
+    expect(readFileSync(join(runDir, "untracked-base", "scratch.txt"), "utf8")).toBe("pre-existing\n");
+    expect(JSON.parse(readFileSync(join(runDir, "untracked-base.json"), "utf8")).files["scratch.txt"].lines).toBe(1);
+
     writeFileSync(join(cwd, "scratch.txt"), "pre-existing\nedited\n");
-    const { changed } = computeChanges(cwd, runDir, RUNS);
-    expect(changed.map((c) => c.path)).toEqual([]);
+    const { changed, diff } = computeChanges(cwd, runDir, RUNS);
+    const byPath = Object.fromEntries(changed.map((c) => [c.path, c]));
+    expect(Object.keys(byPath)).toEqual(["scratch.txt"]);
+    expect(byPath["scratch.txt"]).toEqual({ path: "scratch.txt", added: 1, removed: 0 });
+    expect(diff).toContain("--- a/scratch.txt");
+    expect(diff).toContain("+++ b/scratch.txt");
+    expect(diff).toContain("+edited");
+    expect(diff).not.toContain("+pre-existing");
+  });
+
+  it("reports the deletion of a file that was already untracked, and restores it on reset", () => {
+    const cwd = tmpRepo();
+    writeFileSync(join(cwd, "scratch.txt"), "one\ntwo\n");
+    const runDir = join(cwd, RUNS, "r1");
+    mkdirSync(runDir, { recursive: true });
+    captureBase(cwd, runDir, RUNS);
+    rmSync(join(cwd, "scratch.txt"));
+    const { changed, diff } = computeChanges(cwd, runDir, RUNS);
+    expect(changed).toEqual([{ path: "scratch.txt", added: 0, removed: 2 }]);
+    expect(diff).toContain("deleted file mode");
+    expect(diff).toContain("--- a/scratch.txt");
+    expect(diff).toContain("+++ /dev/null");
+    expect(diff).toContain("-one");
+    resetToBase(cwd, runDir, RUNS);
+    expect(readFileSync(join(cwd, "scratch.txt"), "utf8")).toBe("one\ntwo\n");
+  });
+
+  it("saves and restores a patch over a modified pre-existing untracked file and a deletion", () => {
+    const cwd = tmpRepo();
+    writeFileSync(join(cwd, "scratch.txt"), "one\ntwo\n");
+    writeFileSync(join(cwd, "gone.txt"), "bye\n");
+    const runDir = join(cwd, RUNS, "r1");
+    mkdirSync(runDir, { recursive: true });
+    captureBase(cwd, runDir, RUNS);
+    writeFileSync(join(cwd, "scratch.txt"), "one\ntwo\nthree\n");
+    rmSync(join(cwd, "gone.txt"));
+    const saved = savePatch(cwd, runDir, "best", RUNS);
+    expect(saved.files).toBe(2);
+    resetToBase(cwd, runDir, RUNS);
+    expect(readFileSync(join(cwd, "scratch.txt"), "utf8")).toBe("one\ntwo\n");
+    expect(readFileSync(join(cwd, "gone.txt"), "utf8")).toBe("bye\n");
+    expect(restorePatch(cwd, runDir, "best", RUNS)).toBe(true);
+    expect(readFileSync(join(cwd, "scratch.txt"), "utf8")).toBe("one\ntwo\nthree\n");
+    expect(existsSync(join(cwd, "gone.txt"))).toBe(false);
+  });
+
+  it("leaves the current work in place when the patch to restore does not apply", () => {
+    const cwd = tmpRepo();
+    const runDir = join(cwd, RUNS, "r1");
+    mkdirSync(runDir, { recursive: true });
+    captureBase(cwd, runDir, RUNS);
+    writeFileSync(join(cwd, "a.txt"), "one\ncurrent work\n");
+    writeFileSync(join(cwd, "best.patch"), "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-this line is not there\n+whatever\n");
+    expect(restorePatch(cwd, runDir, "best", RUNS)).toBe(false);
+    expect(readFileSync(join(cwd, "a.txt"), "utf8")).toBe("one\ncurrent work\n");
   });
 
   it("works outside git: changed files are those newer than the start marker, without counts", () => {

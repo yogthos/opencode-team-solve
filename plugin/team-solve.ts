@@ -27,8 +27,8 @@ function resolveSkillPath(): string | null {
 export default Plugin.define({
   id: PLUGIN_ID,
   async setup(ctx) {
-    const options = parseOptions(ctx.options);
     const cwd = ctx.location.directory;
+    const options = parseOptions(ctx.options, cwd);
 
     // Agents: the architect (visible, primary-capable) and one hidden subagent
     // per role with its own permissions. `instructions` is added to the default

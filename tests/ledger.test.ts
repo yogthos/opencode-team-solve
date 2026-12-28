@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { slugify, newRunId, createRun, listRuns, Ledger } from "../src/team/ledger.js";
+import { slugify, newRunId, createRun, listRuns, openRun, Ledger } from "../src/team/ledger.js";
 import { parseTask } from "../src/team/task.js";
 
 const dirs: string[] = [];
@@ -46,7 +46,7 @@ describe("createRun / listRuns", () => {
     expect(run.state.status).toBe("running");
     expect(parseTask(run.ledger.read("task.md")!).prompt).toBe("Fix the thing");
     expect(run.ledger.read("prompt.md")).toBe("Fix the thing");
-    expect(run.ledger.exists("untracked-before.txt")).toBe(true);
+    expect(run.ledger.exists("untracked-base.json")).toBe(true);
     expect(run.ledger.exists("start")).toBe(true);
     expect(run.ledger.state().options.rounds).toBe(2);
     expect(readFileSync(join(cwd, ".opencode/team-solve/.gitignore"), "utf8")).toBe("*\n");
@@ -62,6 +62,38 @@ describe("createRun / listRuns", () => {
 
   it("returns an empty list when no run folder exists", () => {
     expect(listRuns(tmp(), ".runs")).toEqual([]);
+  });
+});
+
+describe("run ids and folders", () => {
+  it("allocates distinct folders for runs started in the same second with the same prompt", () => {
+    const cwd = tmp();
+    const opts = { rounds: 1, directFirst: false, checkTimeoutMs: 1000 };
+    const now = new Date("2026-12-28T09:00:00Z");
+    const a = createRun({ cwd, runsDirRel: ".runs", prompt: "same task", options: opts, now });
+    const b = createRun({ cwd, runsDirRel: ".runs", prompt: "same task", options: opts, now });
+    expect(a.id).not.toBe(b.id);
+    expect(a.dir).not.toBe(b.dir);
+    expect(listRuns(cwd, ".runs")).toHaveLength(2);
+    expect(openRun(cwd, ".runs", b.id).id).toBe(b.id);
+  });
+
+  it("rejects run ids that are not plain folder names or that escape the runs root", () => {
+    const cwd = tmp();
+    createRun({ cwd, runsDirRel: ".runs", prompt: "one", options: { rounds: 0, directFirst: false, checkTimeoutMs: 1000 } });
+    for (const bad of ["../x", "a/b", "..", ".", "", "/etc/passwd", "x\u0000y"]) {
+      expect(() => openRun(cwd, ".runs", bad)).toThrow(/invalid run id/);
+    }
+    expect(() => openRun(cwd, ".runs", "missing-run")).toThrow(/no such run/);
+  });
+
+  it("writes state atomically: no temp files are left behind", () => {
+    const dir = tmp();
+    const l = new Ledger(dir);
+    l.write("state.json", "{}");
+    l.write("state.json", '{"a":1}');
+    expect(readFileSync(join(dir, "state.json"), "utf8")).toBe('{"a":1}');
+    expect(readdirSync(dir).filter((f) => f.includes(".tmp-"))).toEqual([]);
   });
 });
 

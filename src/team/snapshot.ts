@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: MIT
-// The tree's state: a snapshot taken when the run starts (base commit, files
-// already untracked, HEAD), what the run changed since (changes.diff), the
-// per-file counts, and patches to keep or put back. The run's own folder never
-// counts as a change.
+// The tree's state: a snapshot taken when the run starts (base commit, HEAD,
+// and the content of files already untracked), what the run changed since
+// (changes.diff), the per-file counts, and patches to keep or put back. The
+// run's own folder never counts as a change.
 
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { createHash } from "node:crypto";
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative } from "node:path";
 import { git } from "./git.js";
 import type { ChangedFile } from "./scope.js";
 
@@ -14,6 +15,12 @@ export interface BaseInfo {
   base?: string;
   head?: string;
   untrackedBefore: string[];
+}
+
+interface UntrackedBaseInfo {
+  sha256: string;
+  lines: number | null;
+  binary: boolean;
 }
 
 function excludes(excludeRel: string): string[] {
@@ -27,17 +34,48 @@ export function isGitRepo(cwd: string): boolean {
   return git(cwd, ["rev-parse", "--is-inside-work-tree"]).stdout.trim() === "true";
 }
 
-function readLines(path: string): string[] {
-  if (!existsSync(path)) return [];
-  return readFileSync(path, "utf8")
-    .split(/\r?\n/)
-    .filter((l) => l.length > 0);
+export function isBinary(buf: Buffer): boolean {
+  const n = Math.min(buf.length, 8000);
+  for (let i = 0; i < n; i++) if (buf[i] === 0) return true;
+  return false;
+}
+
+export function countLines(buf: Buffer): number | null {
+  if (isBinary(buf)) return null;
+  const text = buf.toString("utf8");
+  if (text.length === 0) return 0;
+  const parts = text.split("\n");
+  return text.endsWith("\n") ? parts.length - 1 : parts.length;
+}
+
+function hashFile(abs: string): string | null {
+  try {
+    return createHash("sha256").update(readFileSync(abs)).digest("hex");
+  } catch {
+    return null;
+  }
+}
+
+function untrackedBasePath(runDir: string, rel: string): string {
+  return join(runDir, "untracked-base", rel);
+}
+
+export function readUntrackedBase(runDir: string): Record<string, UntrackedBaseInfo> {
+  try {
+    const raw = JSON.parse(readFileSync(join(runDir, "untracked-base.json"), "utf8")) as {
+      files?: Record<string, UntrackedBaseInfo>;
+    };
+    return raw.files ?? {};
+  } catch {
+    return {};
+  }
 }
 
 export function captureBase(cwd: string, runDir: string, excludeRel: string): BaseInfo {
   writeFileSync(join(runDir, "start"), String(Date.now()));
+  mkdirSync(join(runDir, "untracked-base"), { recursive: true });
   if (!isGitRepo(cwd)) {
-    writeFileSync(join(runDir, "untracked-before.txt"), "");
+    writeFileSync(join(runDir, "untracked-base.json"), JSON.stringify({ files: {} }));
     return { isGit: false, untrackedBefore: [] };
   }
   const stashed = git(cwd, ["stash", "create"]).stdout.trim();
@@ -49,7 +87,28 @@ export function captureBase(cwd: string, runDir: string, excludeRel: string): Ba
   if (head) writeFileSync(join(runDir, "head.txt"), `${head}\n`);
   const untracked = git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...excludes(excludeRel)]);
   const before = untracked.stdout.split(/\r?\n/).filter((l) => l.length > 0);
-  writeFileSync(join(runDir, "untracked-before.txt"), before.length > 0 ? `${before.join("\n")}\n` : "");
+  // Snapshot pre-existing untracked content so later edits and deletions can
+  // be reported without claiming the original content as newly created work.
+  const files: Record<string, UntrackedBaseInfo> = {};
+  for (const rel of before) {
+    const abs = join(cwd, rel);
+    let buf: Buffer;
+    try {
+      if (!lstatSync(abs).isFile()) continue;
+      buf = readFileSync(abs);
+    } catch {
+      continue;
+    }
+    const copy = untrackedBasePath(runDir, rel);
+    mkdirSync(dirname(copy), { recursive: true });
+    writeFileSync(copy, buf);
+    files[rel] = {
+      sha256: createHash("sha256").update(buf).digest("hex"),
+      lines: countLines(buf),
+      binary: isBinary(buf),
+    };
+  }
+  writeFileSync(join(runDir, "untracked-base.json"), JSON.stringify({ files }, null, 2));
   return { isGit: true, base: base || undefined, head: head || undefined, untrackedBefore: before };
 }
 
@@ -59,27 +118,126 @@ function baseOf(runDir: string): string | undefined {
 }
 
 function newFiles(cwd: string, runDir: string, excludeRel: string): string[] {
-  const before = new Set(readLines(join(runDir, "untracked-before.txt")));
+  const before = new Set(Object.keys(readUntrackedBase(runDir)));
   const r = git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...excludes(excludeRel)]);
   return r.stdout
     .split(/\r?\n/)
     .filter((f) => f.length > 0 && !before.has(f));
 }
 
-function isBinary(buf: Buffer): boolean {
-  const n = Math.min(buf.length, 8000);
-  for (let i = 0; i < n; i++) if (buf[i] === 0) return true;
-  return false;
+function countHunks(diff: string): { added: number | null; removed: number | null } {
+  if (/^Binary files /m.test(diff)) return { added: null, removed: null };
+  let added = 0;
+  let removed = 0;
+  let inHunk = false;
+  for (const line of diff.split("\n")) {
+    if (line.startsWith("@@ ")) {
+      inHunk = true;
+      continue;
+    }
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (line.startsWith("+") && !line.startsWith("+++")) added++;
+    else if (line.startsWith("-") && !line.startsWith("---")) removed++;
+  }
+  return { added, removed };
 }
 
 function newFileEntry(cwd: string, runDir: string, file: string): { diff: string; entry: ChangedFile } {
   const diff = git(cwd, ["diff", "--no-ext-diff", "--no-color", "--no-index", "--binary", "--", "/dev/null", file]).stdout;
   let added: number | null = null;
   try {
-    const buf = readFileSync(join(cwd, file));
-    if (!isBinary(buf)) added = buf.toString("utf8").split("\n").length - 1;
+    added = countLines(readFileSync(join(cwd, file)));
   } catch {}
   return { diff, entry: { path: file, added, removed: added === null ? null : 0 } };
+}
+
+// A pre-existing untracked file the run modified: diff the snapshot copy
+// against the current file and rewrite the headers to a/<rel> b/<rel> so the
+// result is a patch git apply understands.
+function modifiedUntrackedEntry(
+  cwd: string,
+  runDir: string,
+  rel: string,
+  copyAbs: string
+): { diff: string; entry: ChangedFile } {
+  const copyRel = relative(cwd, copyAbs);
+  const raw = git(cwd, ["diff", "--no-ext-diff", "--no-color", "--binary", "--no-index", "--", copyRel, rel]).stdout;
+  const diff = raw
+    .split("\n")
+    .map((line) => {
+      if (line.startsWith("diff --git ")) return `diff --git a/${rel} b/${rel}`;
+      if (line.startsWith("--- a/")) return `--- a/${rel}`;
+      if (line.startsWith("+++ b/")) return `+++ b/${rel}`;
+      return line;
+    })
+    .join("\n");
+  const { added, removed } = countHunks(diff);
+  return { diff, entry: { path: rel, added, removed } };
+}
+
+// A pre-existing untracked file the run deleted: build the deletion diff from
+// the snapshot copy (a new-file diff reversed: headers swapped, hunks negated).
+function deletedUntrackedEntry(
+  cwd: string,
+  runDir: string,
+  rel: string,
+  copyAbs: string
+): { diff: string; entry: ChangedFile } {
+  const copyRel = relative(cwd, copyAbs);
+  const raw = git(cwd, ["diff", "--no-ext-diff", "--no-color", "--binary", "--no-index", "--", "/dev/null", copyRel]).stdout;
+  if (/^Binary files /m.test(raw)) {
+    const diff = `diff --git a/${rel} b/${rel}\ndeleted file mode 100644\nBinary files a/${rel} and /dev/null differ\n`;
+    return { diff, entry: { path: rel, added: null, removed: null } };
+  }
+  const out: string[] = [];
+  let inHunk = false;
+  for (const line of raw.split("\n")) {
+    if (line.startsWith("diff --git ")) {
+      out.push(`diff --git a/${rel} b/${rel}`);
+      continue;
+    }
+    if (line.startsWith("new file mode")) {
+      out.push(`deleted file mode${line.slice("new file mode".length)}`);
+      continue;
+    }
+    if (line.startsWith("index ")) {
+      const parts = line.split(" ");
+      const h = parts[1].split("..")[1] ?? "0000000";
+      out.push(`index ${h}..0000000${parts[2] ? ` ${parts[2]}` : ""}`);
+      continue;
+    }
+    if (line === "--- /dev/null") {
+      out.push(`--- a/${rel}`);
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      out.push("+++ /dev/null");
+      continue;
+    }
+    const hunk = /^@@ -0,0 \+1(?:,(\d+))? @@(.*)$/.exec(line);
+    if (hunk) {
+      out.push(`@@ -1,${hunk[1] ?? "1"} +0,0 @@${hunk[2] ?? ""}`);
+      inHunk = true;
+      continue;
+    }
+    if (line.startsWith("@@ ")) {
+      inHunk = true;
+      out.push(line);
+      continue;
+    }
+    if (inHunk && line.startsWith("+")) {
+      out.push(`-${line.slice(1)}`);
+      continue;
+    }
+    out.push(line);
+  }
+  const diff = out.join("\n");
+  const { added, removed } = countHunks(diff);
+  return { diff, entry: { path: rel, added, removed } };
 }
 
 function parseNumstat(out: string): ChangedFile[] {
@@ -146,6 +304,24 @@ export function computeChanges(cwd: string, runDir: string, excludeRel: string):
       diff += d;
       changed.push(entry);
     }
+    const pre = readUntrackedBase(runDir);
+    for (const rel of Object.keys(pre).sort()) {
+      const copyAbs = untrackedBasePath(runDir, rel);
+      if (!existsSync(copyAbs)) continue;
+      const abs = join(cwd, rel);
+      if (!existsSync(abs)) {
+        const d = deletedUntrackedEntry(cwd, runDir, rel, copyAbs);
+        diff += d.diff;
+        changed.push(d.entry);
+      } else {
+        const h = hashFile(abs);
+        if (h && h !== pre[rel].sha256) {
+          const d = modifiedUntrackedEntry(cwd, runDir, rel, copyAbs);
+          diff += d.diff;
+          changed.push(d.entry);
+        }
+      }
+    }
     writeFileSync(outPath, diff);
     return { changed, diff };
   }
@@ -192,16 +368,31 @@ export function resetToBase(cwd: string, runDir: string, excludeRel: string): bo
       if (statSync(join(cwd, f)).isFile()) rmSync(join(cwd, f), { force: true });
     } catch {}
   }
+  for (const rel of Object.keys(readUntrackedBase(runDir))) {
+    const copyAbs = untrackedBasePath(runDir, rel);
+    if (!existsSync(copyAbs)) continue;
+    const abs = join(cwd, rel);
+    mkdirSync(dirname(abs), { recursive: true });
+    copyFileSync(copyAbs, abs);
+  }
   return true;
 }
 
+// Put the tree at the saved patch. The current tree is saved to memory first:
+// if the patch does not apply, the tree is rolled back to exactly what it was.
 export function restorePatch(cwd: string, runDir: string, name: string, excludeRel: string): boolean {
   const patchPath = join(runDir, `${name}.patch`);
   if (!existsSync(patchPath)) return false;
-  if (!resetToBase(cwd, runDir, excludeRel)) return false;
+  if (!isGitRepo(cwd) || !baseOf(runDir)) return false;
+  const current = computeChanges(cwd, runDir, excludeRel).diff;
   const patch = readFileSync(patchPath, "utf8");
+  if (!resetToBase(cwd, runDir, excludeRel)) return false;
   if (!patch.trim()) return true;
-  return git(cwd, ["apply", "--binary", "-"], { input: patch }).ok;
+  if (git(cwd, ["apply", "--binary", "-"], { input: patch }).ok) return true;
+  if (resetToBase(cwd, runDir, excludeRel) && current.trim()) {
+    git(cwd, ["apply", "--binary", "-"], { input: current });
+  }
+  return false;
 }
 
 export function cleanTree(cwd: string, runDir: string, base: string): string | null {

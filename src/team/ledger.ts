@@ -1,12 +1,45 @@
 // SPDX-License-Identifier: MIT
 // The run folder and its state. Every role reads the ledger from disk; the
-// state file is the machine-readable record of what the harness did.
+// state file is the machine-readable record of what the harness did, written
+// atomically (temp file + rename) so a crash never leaves half a JSON file.
 
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { randomBytes } from "node:crypto";
 import { captureBase } from "./snapshot.js";
 import { renderTask } from "./task.js";
 import { VERSION } from "../version.js";
+
+export type RunStatus = "running" | "done" | "cancelled" | "failed" | "stalled";
+
+export type Phase =
+  | "plan"
+  | "baseline"
+  | "reproduce"
+  | "ideate"
+  | "solve"
+  | "test"
+  | "review"
+  | "repair"
+  | "finalize"
+  | "judge"
+  | "verify"
+  | "done";
+
+export const PHASES: Phase[] = [
+  "plan",
+  "baseline",
+  "reproduce",
+  "ideate",
+  "solve",
+  "test",
+  "review",
+  "repair",
+  "finalize",
+  "judge",
+  "verify",
+  "done",
+];
 
 export interface RunOptions {
   rounds: number;
@@ -35,8 +68,20 @@ export interface RunState {
   createdAt: string;
   updatedAt: string;
   prompt: string;
-  status: "running" | "done" | "cancelled" | "failed";
+  status: RunStatus;
   options: RunOptions;
+  /** The next phase the driver runs; set before each action so a crashed run can resume. */
+  phase?: Phase;
+  /** The round of the current tree (0 = the direct attempt, 1 = first solve, +1 per repair/finalize). */
+  round?: number;
+  /** Repair rounds run so far (budget: options.rounds). */
+  repairs?: number;
+  /** The one fresh finalize turn already ran. */
+  finalized?: boolean;
+  /** Check / Scope overrides the person gave, kept so a later plan rerun honors them. */
+  overrides?: { check?: string; scope?: string[] };
+  /** Feedback from chat for the next repair/solve turn. */
+  feedback?: string;
   steps: StepRecord[];
   verdict?: "PASS" | "FAIL";
   check?: { kind: string; status: 0 | 1 | 3; round: number };
@@ -71,6 +116,22 @@ export function newRunId(task: string, now: Date = new Date()): string {
   return `${stamp(now)}-${slugify(task)}`;
 }
 
+// Run ids are opaque directory names: no separators, no dots-only, no escapes.
+export function isValidRunId(id: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) && !id.includes("..");
+}
+
+function atomicWrite(path: string, content: string): void {
+  const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+  writeFileSync(tmp, content);
+  try {
+    renameSync(tmp, path);
+  } catch (e) {
+    rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
 export class Ledger {
   readonly dir: string;
   constructor(dir: string) {
@@ -93,7 +154,9 @@ export class Ledger {
   }
 
   write(name: string, content: string): void {
-    writeFileSync(this.path(name), content);
+    const p = this.path(name);
+    mkdirSync(resolve(p, ".."), { recursive: true });
+    atomicWrite(p, content);
   }
 
   append(name: string, content: string): void {
@@ -132,7 +195,12 @@ export class Ledger {
   }
 }
 
-export interface Run { id: string; dir: string; ledger: Ledger; state: RunState }
+export interface Run {
+  id: string;
+  dir: string;
+  ledger: Ledger;
+  state: RunState;
+}
 
 export function createRun(opts: {
   cwd: string;
@@ -140,15 +208,33 @@ export function createRun(opts: {
   prompt: string;
   options: RunOptions;
   now?: Date;
+  /** Snapshot the tree now (default). solveTask takes the snapshot under the working-tree lock instead. */
+  capture?: boolean;
 }): Run {
   const now = opts.now ?? new Date();
-  const id = newRunId(opts.prompt, now);
   const root = resolve(opts.cwd, opts.runsDirRel);
-  const dir = resolve(root, id);
-  mkdirSync(dir, { recursive: true });
+  mkdirSync(root, { recursive: true });
   // The run ledger is never part of the change: the runs root ignores itself.
   const ignore = join(root, ".gitignore");
   if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
+  // Atomic allocation: two runs started in the same second never share a folder.
+  const baseId = newRunId(opts.prompt, now);
+  let id = baseId;
+  let dir = resolve(root, id);
+  let made = false;
+  for (let attempt = 0; attempt < 8 && !made; attempt++) {
+    if (attempt > 0) {
+      id = `${baseId}-${randomBytes(2).toString("hex")}`;
+      dir = resolve(root, id);
+    }
+    try {
+      mkdirSync(dir);
+      made = true;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+  }
+  if (!made) throw new Error(`could not allocate a run folder under ${root}`);
   const ledger = new Ledger(dir);
   ledger.write("prompt.md", opts.prompt);
   ledger.write("task.md", renderTask(opts.prompt));
@@ -161,10 +247,11 @@ export function createRun(opts: {
     prompt: opts.prompt,
     status: "running",
     options: opts.options,
+    phase: "plan",
     steps: [],
   };
   ledger.saveState(state);
-  captureBase(opts.cwd, dir, opts.runsDirRel);
+  if (opts.capture !== false) captureBase(opts.cwd, dir, opts.runsDirRel);
   return { id, dir, ledger, state };
 }
 
@@ -173,7 +260,7 @@ export function listRuns(cwd: string, runsDirRel: string): string[] {
   if (!existsSync(root)) return [];
   try {
     return readdirSync(root, { withFileTypes: true })
-      .filter((e) => e.isDirectory() && existsSync(join(root, e.name, "state.json")))
+      .filter((e) => e.isDirectory() && isValidRunId(e.name) && existsSync(join(root, e.name, "state.json")))
       .map((e) => e.name)
       .sort()
       .reverse();
@@ -183,7 +270,10 @@ export function listRuns(cwd: string, runsDirRel: string): string[] {
 }
 
 export function openRun(cwd: string, runsDirRel: string, id: string): Run {
-  const dir = resolve(cwd, runsDirRel, id);
+  if (!isValidRunId(id)) throw new Error(`invalid run id: ${id}`);
+  const root = resolve(cwd, runsDirRel);
+  const dir = resolve(root, id);
+  if (!dir.startsWith(`${root}/`)) throw new Error(`invalid run id: ${id}`);
   const ledger = new Ledger(dir);
   if (!existsSync(join(dir, "state.json"))) throw new Error(`no such run: ${id}`);
   return { id, dir, ledger, state: ledger.state() };

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MIT
 import { describe, expect, it } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DEFAULT_OPTIONS, parseModelRef, parseOptions } from "../src/team/options.js";
 import { agentSpecs, architectPermissions, ROLES, ROLE_IDS, rolePermissions, temperatures } from "../src/team/roles.js";
 
@@ -17,6 +20,23 @@ describe("parseOptions", () => {
     expect(o.directFirst).toBe(true);
     expect(o.temperatures).toBe(false);
     expect(o.model).toBe("anthropic/claude-sonnet-5-5#high");
+  });
+
+  it("requires a dedicated runs root inside the project when cwd is known", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "ts-opt-"));
+    try {
+      mkdirSync(join(cwd, "src"));
+      writeFileSync(join(cwd, "src", "app.ts"), "x\n");
+      expect(parseOptions({ runsDir: "." }, cwd).runsDir).toBe(DEFAULT_OPTIONS.runsDir);
+      expect(parseOptions({ runsDir: "src" }, cwd).runsDir).toBe(DEFAULT_OPTIONS.runsDir);
+      expect(parseOptions({ runsDir: "fresh-runs" }, cwd).runsDir).toBe("fresh-runs");
+      // an existing runs root with a run folder in it is accepted
+      mkdirSync(join(cwd, ".runs", "r1"), { recursive: true });
+      writeFileSync(join(cwd, ".runs", "r1", "state.json"), "{}");
+      expect(parseOptions({ runsDir: ".runs" }, cwd).runsDir).toBe(".runs");
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 
   it("clamps rounds and refuses a runs dir outside the project", () => {

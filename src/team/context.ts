@@ -6,7 +6,7 @@
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { git } from "./git.js";
-import { isGitRepo } from "./snapshot.js";
+import { isBinary, isGitRepo } from "./snapshot.js";
 import { parseScopePaths } from "./scope.js";
 import { section } from "./texts.js";
 
@@ -77,10 +77,32 @@ export function gatherContext(opts: GatherContextOpts): string {
       add(`# ${p}: not there yet (a file the work makes)\n\n`);
     } else if (statSync(full).isDirectory()) {
       add(`# ${p} (the files in it)\n\n`);
-      for (const f of listDir(cwd, p, excludeRel).slice(0, 300)) add(`${f}\n`);
+      const files = listDir(cwd, p, excludeRel);
+      for (const f of files.slice(0, 300)) add(`${f}\n`);
       add("\n");
       if (p === "." && existsSync(join(cwd, "README.md"))) {
         add(`# README.md\n\n\`\`\`\n${readFileSync(join(cwd, "README.md"), "utf8").slice(0, 20000)}\n\`\`\`\n\n`);
+      }
+      // The ideators have no tools: a directory Scope includes bounded
+      // contents of its files, not only their names.
+      for (const f of files.filter((x) => x !== "README.md").slice(0, 200)) {
+        const abs = join(cwd, f);
+        let buf: Buffer;
+        try {
+          const st = statSync(abs);
+          if (st.size > 200_000) {
+            add(`# ${f}: (too large to include: ${st.size} bytes)\n\n`);
+            continue;
+          }
+          buf = readFileSync(abs);
+        } catch {
+          continue;
+        }
+        if (isBinary(buf)) {
+          add(`# ${f}: (binary)\n\n`);
+          continue;
+        }
+        add(`# ${f}\n\n\`\`\`\n${buf.toString("utf8").slice(0, 20000)}\n\`\`\`\n\n`);
       }
     } else {
       add(`# ${p}\n\n\`\`\`\n${readFileSync(full, "utf8").slice(0, 40000)}\n\`\`\`\n\n`);

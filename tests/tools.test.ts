@@ -78,12 +78,15 @@ describe("teamTools", () => {
     const run = tools.find((t) => t.name === "team_run")!;
     expect((run.input as { properties: { step: { enum: string[] } } }).properties.step.enum).toEqual([
       "plan",
+      "reproduce",
       "ideate",
       "solve",
       "review",
       "repair",
+      "finalize",
       "judge",
       "verify",
+      "resume",
     ]);
     for (const t of tools) expect(t.description.length).toBeGreaterThan(40);
   });

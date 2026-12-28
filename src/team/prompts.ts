@@ -77,6 +77,14 @@ Otherwise read task.md, plan.md, changes.diff and test-output.log, then correct 
 
 Write <run>/repair.md: what you changed and what the Check printed. Append a short repair note under \`## Repair\` in notes.md. Run the Check before you finish. Do not start another repair round. Do not change task.md, prompt.md, test data or the project's tests. Do not commit, check out, reset or stash. Do not spawn agents. Do not start a run.`;
 
+export const REPRODUCER_INSTRUCTIONS = `You are the reproducer, in a fresh context, and you do one thing: write the reproduction.
+
+The task is <run>/task.md; its Prompt describes behaviour that is wrong. Write <run>/repro: one executable (chmod +x), a shell line or a program in whatever this project runs, called from the project root. Run from the project root, it must exit non-zero while the behaviour the Prompt describes is present, and 0 once the project behaves as the Prompt expects: the smallest input that shows the defect, in the Prompt's own terms, nothing the Prompt does not say.
+
+Use the project's own interpreter, build or test runner, as the project in front of you is run; paths relative to the project root, never the project's absolute path. The harness runs it in a clean copy of the tree as the run found it: it must fail there (a reproduction that passes there reproduces nothing).
+
+Change no file of the project and write nothing into it: the reproduction and anything it needs live in <run>/. Do not change task.md or prompt.md. Do not spawn agents. Do not start a run. Append a line to <run>/notes.md under \`## Reproduction\`: what repro runs and what it checks.`;
+
 export const JUDGE_INSTRUCTIONS = `You are the judge, in a fresh context: you have seen none of the team's reasoning. Decide whether the change does what the task's Prompt asks, completely and correctly, within its Scope, and nothing the task did not ask.
 
 Done when is the planner's reading of the Prompt: a line of it that asks for what the Prompt does not (a changelog entry, docs, a test of a given shape, a wording the Prompt does not give) is not a reason to FAIL. The verdict is on the work, not on what it reports. A change that removes content the task did not ask to remove fails.
@@ -109,7 +117,7 @@ export function solveUserMessage(
   const lines = [`The run folder is ${runRel}/.`];
   if (opts.afterFailedDirect) {
     lines.push(
-      "A first attempt at the task is already in the tree and did not pass: changes.diff is what it changed, direct-check.log what the Check and the Scope said of it. Keep what is right in it, correct what is wrong, undo what the task did not ask for."
+      "A first attempt at the task is already in the tree and did not pass: changes.diff is what it changed, round-0-check.log what the Check and the Scope said of it. Keep what is right in it, correct what is wrong, undo what the task did not ask for."
     );
   }
   lines.push(
@@ -191,4 +199,14 @@ ${cap(opts.checkLog, 15_000, "Check output")}
 ${opts.repro ? `# The reproduction\n\n${opts.repro}\n\n` : ""}Check: ${opts.checkKind}, status ${status}.
 
 Decide whether the change does what the task's Prompt asks. Start your answer with the line \`verdict: PASS\` or \`verdict: FAIL\`, then the reasons.`;
+}
+
+export function reproduceUserMessage(runRel: string): string {
+  return `The run folder is ${runRel}/. Read ${runRel}/task.md and ${runRel}/prompt.md, then write ${runRel}/repro as your instructions say: one executable that fails while the behaviour the Prompt describes is present and exits 0 once the project behaves as the Prompt expects. Test it by running it from ${runRel}/baseline-tree (a clean copy of the tree as the run found it) when that folder is there: it must fail there. Change no project file. Append what repro runs and what it checks to ${runRel}/notes.md under \`## Reproduction\`.`;
+}
+
+export function finalizeUserMessage(runRel: string, checkTail: string): string {
+  return `The run folder is ${runRel}/. This is FINALIZE: the loop has ended without a clean pass. Produce the DEFINITIVE deliverable now, using the notes, the proposals and the current tree.
+
+${checkTail ? `The last Check printed (tail):\n\n\`\`\`\n${checkTail}\n\`\`\`\n\n` : ""}Read ${runRel}/task.md, ${runRel}/plan.md and ${runRel}/notes.md, do the task as task.md's Deliverable says, within its Scope, and run the Check before you finish. Do not start another round.`;
 }

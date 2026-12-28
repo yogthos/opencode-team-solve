@@ -292,12 +292,17 @@ describe("solveTask — the team loop", () => {
     rt.handlers["team-planner"] = planner(CONTENT_CHECK);
     rt.handlers["team-ideator-a"] = () => "Proposal A.";
     rt.handlers["team-ideator-b"] = () => "Proposal B.";
-    rt.handlers["team-solver"] = solverWrites("ok");
+    let solves = 0;
+    rt.handlers["team-solver"] = (p, c) => {
+      solves++;
+      // the solve writes the right file; the finalize turn fails to fix the broken repair
+      return solves === 1 ? solverWrites("ok")(p, c) : solverWrites("broken")(p, c);
+    };
     let reviews = 0;
     rt.handlers["team-reviewer"] = (p, c) => (++reviews === 1 ? FAIL_REVIEW(p, c) : PASS_REVIEW(p, c));
     rt.handlers["team-repairer"] = repairerWrites("broken");
     rt.handlers["team-judge"] = () => "verdict: PASS\nok";
-    const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok", rounds: 2 });
+    const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok", rounds: 1 });
     expect(res.verdict).toBe("PASS");
     const state = openRun(cwd, RUNS, res.run).state;
     expect(state.keptBest).toBe(true);

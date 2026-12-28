@@ -44,6 +44,9 @@ describe("gatherContext", () => {
     expect(out).toContain("1. read src/app.ts");
     expect(out).toContain("# src (the files in it)");
     expect(out).toContain("src/app.ts");
+    // directory-scoped contents are included, not only the file names
+    expect(out).toContain("# src/app.ts");
+    expect(out).toContain("export const x = 1;");
     expect(out).toContain("new-file.ts: not there yet");
     expect(out).toContain("# The last commit");
     expect(out).toContain("initial commit");
@@ -55,7 +58,7 @@ describe("gatherContext", () => {
     writeFileSync(join(cwd, "src", "huge.ts"), "x".repeat(50_000));
     const runDir = join(cwd, ".runs", "r1");
     mkdirSync(runDir, { recursive: true });
-    const task = TASK.replace("`src/`\n`new-file.ts`", "`.`\n`src/huge.ts`");
+    const task = TASK.replace("`src/`\n`new-file.ts`", "`.`");
     const out = gatherContext({ cwd, runDir, taskMd: task, planMd: PLAN, excludeRel: ".runs" });
     expect(out).toContain("# README.md");
     expect(out).toContain("# . (the files in it)");

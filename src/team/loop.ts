@@ -1,15 +1,27 @@
 // SPDX-License-Identifier: MIT
-// The loop: plan → settle → baseline → ideate (A ‖ B) → solve → check →
-// (review → repair → check)* → judge → verify. The decisions and the Check
-// are harness logic; the roles are fresh model contexts. Guards: the round
-// budget, a repair that changes nothing stops the loop, the best passing tree
-// is kept, and a failed final Check is never reported as done.
+// The loop, as a resumable phase machine:
+//   plan → baseline → [reproduce] → [direct solve → test] → ideate → solve →
+//   test → (review → repair → test)* → [finalize → test → review] → judge → verify
+// The decisions and the Check are harness logic; the roles are fresh model
+// contexts. Guards: one run mutates a working tree at a time (lock), every
+// active run owns an abort controller (team_cancel aborts it), the repair
+// budget counts repairs separately from rounds, a repair that changes nothing
+// stops the loop, the best tree that passed the Check is kept, a verdict needs
+// affirmative evidence, and a failed final Check is never reported as done.
 
-import { copyFileSync, existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { runBaseline, runCheck, type CheckRun, type CheckStatus } from "./check.js";
+import { accessSync, constants, copyFileSync, existsSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import {
+  hasSampleTests,
+  proveReproduction,
+  runBaseline,
+  runCheck,
+  type CheckRun,
+  type CheckStatus,
+} from "./check.js";
 import { gatherContext } from "./context.js";
-import { createRun, listRuns, openRun, type Run, type RunState } from "./ledger.js";
+import { createRun, isValidRunId, listRuns, openRun, type Phase, type Run, type RunState } from "./ledger.js";
+import { acquireWorktreeLock, lockHolder, LockCancelledError, type WorktreeLock } from "./lock.js";
 import { MAX_ROUNDS, parseModelRef, type ModelRef, type TeamSolveOptions } from "./options.js";
 import {
   ARCHITECT_INSTRUCTIONS,
@@ -18,20 +30,33 @@ import {
   JUDGE_INSTRUCTIONS,
   PLANNER_INSTRUCTIONS,
   REPAIRER_INSTRUCTIONS,
+  REPRODUCER_INSTRUCTIONS,
   REVIEWER_INSTRUCTIONS,
   SOLVER_INSTRUCTIONS,
+  finalizeUserMessage,
   judgeUserMessage,
   ideateUserMessage,
   planUserMessage,
   repairUserMessage,
+  reproduceUserMessage,
   reviewUserMessage,
   solveUserMessage,
 } from "./prompts.js";
 import { ROLES, type RoleId } from "./roles.js";
+import type { RoleTurnResult } from "./runtime.js";
 import type { RoleRuntime } from "./runtime.js";
 import { scopeReport } from "./scope.js";
-import { computeChanges, ensureHead, restorePatch, savePatch, trackedAtBase } from "./snapshot.js";
-import { parseTask, renderPromptBody, renderTask, settleTask, validateTask } from "./task.js";
+import {
+  captureBase,
+  cleanTree as createCleanTree,
+  computeChanges,
+  ensureHead,
+  removeCleanTree,
+  restorePatch,
+  savePatch,
+  trackedAtBase,
+} from "./snapshot.js";
+import { parseCheck, parseTask, renderPromptBody, renderTask, settleTask, validateTask } from "./task.js";
 import { replaceSections } from "./texts.js";
 import { parseVerdict, type Verdict } from "./verdict.js";
 
@@ -44,6 +69,13 @@ export interface TeamEnv {
   signal?: AbortSignal;
   progress?: (update: { status?: string; message?: string }) => Promise<void> | void;
   now?: () => Date;
+  /** How long to wait for another run to release the working tree (0 = until it does). */
+  lockTimeoutMs?: number;
+}
+
+interface ActiveRun {
+  controller: AbortController;
+  sessions: Set<string>;
 }
 
 interface RunCtx {
@@ -54,22 +86,20 @@ interface RunCtx {
   runDir: string;
   runRel: string;
   model?: ModelRef;
+  active?: ActiveRun;
 }
 
-const activeSessions = new Map<string, Set<string>>();
-
-function track(runId: string, sessionID: string, on: boolean): void {
-  let set = activeSessions.get(runId);
-  if (!set) {
-    set = new Set();
-    activeSessions.set(runId, set);
-  }
-  if (on) set.add(sessionID);
-  else set.delete(sessionID);
-}
+// One entry per run currently executing in this process. team_cancel aborts its
+// controller, which stops the driver at the next boundary and kills any Check
+// process through the combined signal.
+const activeRuns = new Map<string, ActiveRun>();
 
 export function activeSessionIds(runId: string): string[] {
-  return [...(activeSessions.get(runId) ?? [])];
+  return [...(activeRuns.get(runId)?.sessions ?? [])];
+}
+
+export function isActiveRun(runId: string): boolean {
+  return activeRuns.has(runId);
 }
 
 function errMsg(e: unknown): string {
@@ -95,6 +125,40 @@ function makeCtx(env: TeamEnv, options: TeamSolveOptions, run: Run): RunCtx {
   };
 }
 
+function isCancelled(ctx: RunCtx): boolean {
+  return Boolean(ctx.active?.controller.signal.aborted) || Boolean(ctx.env.signal?.aborted);
+}
+
+function signalFor(ctx: RunCtx): AbortSignal {
+  const signals: AbortSignal[] = [];
+  if (ctx.active) signals.push(ctx.active.controller.signal);
+  if (ctx.env.signal) signals.push(ctx.env.signal);
+  if (signals.length === 0) return new AbortController().signal;
+  if (signals.length === 1) return signals[0];
+  return AbortSignal.any(signals);
+}
+
+// Another process may have advanced the run while this one waited for the
+// lock: reload the persisted state before touching it.
+function reloadState(ctx: RunCtx): void {
+  try {
+    const fresh = ctx.run.ledger.state();
+    Object.assign(ctx.state, fresh);
+  } catch {}
+}
+
+function setPhase(ctx: RunCtx, phase: Phase): void {
+  ctx.state.phase = phase;
+  ctx.run.ledger.saveState(ctx.state);
+}
+
+function markCancelled(ctx: RunCtx, note = "cancelled before verify"): void {
+  if (ctx.state.status === "cancelled") return;
+  ctx.state.status = "cancelled";
+  ctx.state.verdict = "FAIL";
+  ctx.run.ledger.record(ctx.state, { step: "cancel", status: "cancelled", note });
+}
+
 function ensureHeadNote(ctx: RunCtx): void {
   const note = ensureHead(ctx.env.cwd, ctx.runDir);
   if (note) ctx.run.ledger.record(ctx.state, { step: "scope", status: "ok", note });
@@ -105,7 +169,29 @@ function statusOf(raw: string | undefined): CheckStatus {
   return s === "0" ? 0 : s === "1" ? 1 : 3;
 }
 
+function safeChanged(ctx: RunCtx): string[] {
+  if (!ctx.run.ledger.exists("start")) return [];
+  try {
+    return computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).changed.map((c) => c.path);
+  } catch {
+    return [];
+  }
+}
+
 // ---- agent steps -----------------------------------------------------------
+
+interface AgentOutcome {
+  ok: boolean;
+  cancelled: boolean;
+  completed: boolean;
+  cutoff: boolean;
+  sessionID?: string;
+  text: string;
+  problems: string[];
+  durationMs: number;
+  cost?: number;
+  tokens?: { input?: number; output?: number };
+}
 
 async function runAgent(
   ctx: RunCtx,
@@ -113,13 +199,27 @@ async function runAgent(
   step: string,
   round: number | undefined,
   prompt: string,
-  target: (reply: string) => string[],
-  opts?: { maxNudges?: number }
-): Promise<{ ok: boolean; sessionID?: string; text: string; problems: string[] }> {
+  target: (reply: string) => string[] | Promise<string[]>,
+  opts?: { maxNudges?: number; requiresComplete?: boolean }
+): Promise<AgentOutcome> {
   const role = ROLES[roleId];
+  const requiresComplete = opts?.requiresComplete ?? role.tools === "none";
   const where = round !== undefined ? ` (round ${round})` : "";
   const title = `team-solve ${ctx.run.id}: ${role.title}${round !== undefined ? ` r${round}` : ""}`;
   await say(ctx, `team-solve: ${role.title}${where}`, `run ${ctx.run.id}`);
+  const empty = (problems: string[], note?: string): AgentOutcome => ({
+    ok: false,
+    cancelled: false,
+    completed: false,
+    cutoff: false,
+    text: "",
+    problems,
+    durationMs: 0,
+    cost: undefined,
+    tokens: undefined,
+  });
+  if (isCancelled(ctx)) return { ...empty([]), cancelled: true };
+
   let sessionID: string | undefined;
   try {
     const started = await ctx.env.runtime.start({
@@ -133,45 +233,115 @@ async function runAgent(
   } catch (e) {
     const note = `could not start the ${role.agentId} session: ${errMsg(e)}`;
     ctx.run.ledger.record(ctx.state, { step, round, role: role.agentId, status: "failed", note });
-    return { ok: false, text: "", problems: [note] };
+    return empty([note]);
   }
-  track(ctx.run.id, sessionID, true);
+  ctx.active?.sessions.add(sessionID);
+  let totalDuration = 0;
+  let totalCost = 0;
+  let tokensIn = 0;
+  let tokensOut = 0;
   try {
-    let reply;
-    try {
-      reply = await ctx.env.runtime.send(sessionID, prompt);
-    } catch (e) {
-      const note = `the ${role.agentId} session failed: ${errMsg(e)}`;
-      ctx.run.ledger.record(ctx.state, { step, round, role: role.agentId, status: "failed", sessionID, note });
-      return { ok: false, sessionID, text: "", problems: [note] };
-    }
-    let problems = target(reply.text);
+    let reply: RoleTurnResult;
+    let problems: string[] = [];
     let nudges = 0;
     const maxNudges = opts?.maxNudges ?? 2;
-    while (problems.length > 0 && nudges < maxNudges && reply.outcome !== "interrupted") {
+    let message = prompt;
+    for (;;) {
+      try {
+        reply = await ctx.env.runtime.send(sessionID, message);
+      } catch (e) {
+        const note = `the ${role.agentId} session failed: ${errMsg(e)}`;
+        ctx.run.ledger.record(ctx.state, {
+          step,
+          round,
+          role: role.agentId,
+          status: "failed",
+          sessionID,
+          durationMs: totalDuration,
+          cost: totalCost || undefined,
+          note,
+        });
+        return { ...empty([note]), sessionID, durationMs: totalDuration, cost: totalCost || undefined };
+      }
+      totalDuration += reply.durationMs;
+      if (typeof reply.cost === "number") totalCost += reply.cost;
+      if (reply.tokens) {
+        tokensIn += reply.tokens.input ?? 0;
+        tokensOut += reply.tokens.output ?? 0;
+      }
+      const cancelled = reply.outcome === "interrupted" || isCancelled(ctx);
+      if (cancelled) {
+        ctx.run.ledger.record(ctx.state, {
+          step,
+          round,
+          role: role.agentId,
+          status: "cancelled",
+          sessionID,
+          durationMs: totalDuration,
+          cost: totalCost || undefined,
+          note: "interrupted",
+        });
+        return {
+          ok: false,
+          cancelled: true,
+          completed: false,
+          cutoff: false,
+          sessionID,
+          text: reply.text,
+          problems: [],
+          durationMs: totalDuration,
+          cost: totalCost || undefined,
+          tokens: tokensIn || tokensOut ? { input: tokensIn, output: tokensOut } : undefined,
+        };
+      }
+      problems = await target(reply.text);
+      const terminalFailure = reply.outcome === "failed" || reply.outcome === "unknown";
+      const cutoff = reply.finish === "length";
+      const needsMore = problems.length > 0 || terminalFailure || (requiresComplete && cutoff);
+      if (!needsMore || nudges >= maxNudges) break;
       nudges++;
-      await say(ctx, `team-solve: ${role.title}${where} — not done yet`, problems.join("; "));
-      reply = await ctx.env.runtime.send(
-        sessionID,
-        `not done: ${problems.join("; ")}.\nFix what is missing and finish now.`
-      );
-      problems = target(reply.text);
+      const parts: string[] = [];
+      if (problems.length > 0) parts.push(`not done: ${problems.join("; ")}.`);
+      if (terminalFailure) parts.push(`the previous turn did not complete (${reply.error ?? reply.outcome}).`);
+      if (requiresComplete && cutoff) parts.push("your reply was cut off at the token limit before it finished.");
+      message = `${parts.join(" ")} Continue and finish your part now.`;
+      await say(ctx, `team-solve: ${role.title}${where} — not done yet`, parts.join(" "));
     }
-    const ok = problems.length === 0 && reply.outcome !== "interrupted";
+    const terminalFailure = reply.outcome === "failed" || reply.outcome === "unknown";
+    const cutoff = reply.finish === "length";
+    const completed = reply.outcome === "succeeded" && !cutoff;
+    const ok = !terminalFailure && problems.length === 0 && !(requiresComplete && cutoff);
+    const notes: string[] = [];
+    if (problems.length > 0) notes.push(problems.join("; "));
+    else if (terminalFailure) notes.push(reply.error ?? `the turn ended ${reply.outcome}`);
+    else if (requiresComplete && cutoff) notes.push("the reply was cut off at the token limit before it finished");
+    else if (cutoff) notes.push("the turn was cut off at the token limit (its files were kept)");
+    else if (reply.error) notes.push(reply.error);
     ctx.run.ledger.record(ctx.state, {
       step,
       round,
       role: role.agentId,
       status: ok ? "ok" : "failed",
-      durationMs: reply.durationMs,
-      cost: reply.cost,
-      tokens: reply.tokens,
+      durationMs: totalDuration,
+      cost: totalCost || undefined,
+      tokens: tokensIn || tokensOut ? { input: tokensIn, output: tokensOut } : undefined,
       sessionID,
-      note: problems.length > 0 ? problems.join("; ") : reply.error,
+      note: notes.length > 0 ? notes.join("; ") : undefined,
     });
-    return { ok, sessionID, text: reply.text, problems };
+    return {
+      ok,
+      cancelled: false,
+      completed,
+      cutoff,
+      sessionID,
+      text: reply.text,
+      problems,
+      durationMs: totalDuration,
+      cost: totalCost || undefined,
+      tokens: tokensIn || tokensOut ? { input: tokensIn, output: tokensOut } : undefined,
+    };
   } finally {
-    track(ctx.run.id, sessionID, false);
+    ctx.active?.sessions.delete(sessionID);
   }
 }
 
@@ -194,9 +364,10 @@ async function stepPlan(ctx: RunCtx): Promise<boolean> {
 
 // Fill a section the planner left out or got wrong, keep the Prompt as given,
 // and apply the person's explicit check/scope when they gave one.
-function stepSettle(ctx: RunCtx, overrides?: { check?: string; scope?: string[] }): void {
+function stepSettle(ctx: RunCtx): void {
   const prompt = ctx.run.ledger.read("prompt.md") ?? ctx.state.prompt;
   let taskMd = ctx.run.ledger.read("task.md") ?? renderTask(prompt);
+  const overrides = ctx.state.overrides;
   const updates: Record<string, string> = {};
   if (overrides?.check?.trim()) updates["Check"] = `\`${overrides.check.trim()}\``;
   if (overrides?.scope && overrides.scope.length > 0) {
@@ -223,28 +394,6 @@ function stepSettle(ctx: RunCtx, overrides?: { check?: string; scope?: string[] 
   }
 }
 
-function stepBaseline(ctx: RunCtx): void {
-  const taskMd = ctx.run.ledger.read("task.md") ?? "";
-  const r = runBaseline({
-    cwd: ctx.env.cwd,
-    runDir: ctx.runDir,
-    taskMd,
-    timeoutMs: ctx.options.checkTimeoutMs,
-  });
-  if (!r) {
-    ctx.run.ledger.record(ctx.state, { step: "baseline", status: "skipped", note: "not in git: no clean copy to run the Check on" });
-    return;
-  }
-  const note =
-    r.status === 0
-      ? "the Check passes on the tree as found"
-      : r.status === 3
-        ? "nothing to run"
-        : "the Check FAILS before any change: the judge decides";
-  ctx.run.ledger.record(ctx.state, { step: "baseline", status: "ok", note });
-  ctx.run.ledger.write("baseline-note.txt", `${note}\n`);
-}
-
 function stepContext(ctx: RunCtx): void {
   const taskMd = ctx.run.ledger.read("task.md") ?? "";
   const planMd = ctx.run.ledger.read("plan.md") ?? "";
@@ -253,14 +402,14 @@ function stepContext(ctx: RunCtx): void {
 
 async function stepIdeate(ctx: RunCtx): Promise<{ a: boolean; b: boolean }> {
   const context = ctx.run.ledger.read("context.md") ?? "";
-  const ask = (which: "a" | "b") => (text: string) =>
+  const ask = () => (text: string) =>
     text.trim().length > 0 ? [] : ["your reply was empty: answer with the proposal alone, in markdown, five lines at least"];
   const [a, b] = await Promise.all([
-    runAgent(ctx, "ideator-a", "ideate-a", undefined, ideateUserMessage(context, "a"), ask("a"), { maxNudges: 1 }),
-    runAgent(ctx, "ideator-b", "ideate-b", undefined, ideateUserMessage(context, "b"), ask("b"), { maxNudges: 1 }),
+    runAgent(ctx, "ideator-a", "ideate-a", undefined, ideateUserMessage(context, "a"), ask(), { maxNudges: 1 }),
+    runAgent(ctx, "ideator-b", "ideate-b", undefined, ideateUserMessage(context, "b"), ask(), { maxNudges: 1 }),
   ]);
-  if (a.text.trim()) ctx.run.ledger.write("proposal-a.md", `${a.text.trim()}\n`);
-  if (b.text.trim()) ctx.run.ledger.write("proposal-b.md", `${b.text.trim()}\n`);
+  if (a.ok && a.text.trim()) ctx.run.ledger.write("proposal-a.md", `${a.text.trim()}\n`);
+  if (b.ok && b.text.trim()) ctx.run.ledger.write("proposal-b.md", `${b.text.trim()}\n`);
   return { a: a.ok, b: b.ok };
 }
 
@@ -277,6 +426,13 @@ async function stepSolve(
   let msg = solveUserMessage(ctx.runRel, { direct: opts.direct, afterFailedDirect: opts.afterFailedDirect });
   if (opts.feedback) msg += `\n\nThe person added this to the chat:\n${opts.feedback}`;
   const r = await runAgent(ctx, "solver", "solve", opts.round, msg, () => solveProblems(ctx));
+  return r.ok;
+}
+
+async function stepFinalize(ctx: RunCtx, round: number): Promise<boolean> {
+  const checkLog = ctx.run.ledger.read("test-output.log") ?? "";
+  const msg = finalizeUserMessage(ctx.runRel, tail(checkLog.trim(), 1500));
+  const r = await runAgent(ctx, "solver", "finalize", round, msg, () => [], { maxNudges: 0 });
   return r.ok;
 }
 
@@ -299,14 +455,68 @@ async function stepRepair(ctx: RunCtx, repairIndex: number, feedback?: string): 
   return r.ok;
 }
 
+async function stepReproduce(ctx: RunCtx): Promise<boolean> {
+  const taskMd = ctx.run.ledger.read("task.md") ?? "";
+  const spec = parseCheck(taskMd, { hasSamples: hasSampleTests(ctx.env.cwd) });
+  if (!spec.wantsRepro) {
+    ctx.run.ledger.record(ctx.state, { step: "reproduce", status: "skipped", note: "the Check does not ask for a reproduction" });
+    return false;
+  }
+  const reproPath = join(ctx.runDir, "repro");
+  const treePath = join(ctx.runDir, "baseline-tree");
+  const base = (ctx.run.ledger.read("base.txt") ?? "").trim();
+  let clean: string | null = existsSync(treePath) ? treePath : null;
+  if (!clean && base) clean = createCleanTree(ctx.env.cwd, ctx.runDir, base);
+  let proof: { proven: boolean; status: number; output: string } = { proven: false, status: 0, output: "" };
+  const target = async (): Promise<string[]> => {
+    const problems: string[] = [];
+    try {
+      accessSync(reproPath, constants.X_OK);
+    } catch {
+      problems.push(
+        `${ctx.runRel}/repro is missing or not executable: one executable (chmod +x) that exits non-zero while the behaviour the Prompt describes is present, and 0 once the project behaves as the Prompt expects`
+      );
+      return problems;
+    }
+    if (computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).diff.trim().length > 0) {
+      problems.push("the reproduction must live in the run folder only: the project's files are unchanged");
+    }
+    if (!clean) return problems; // no clean copy to prove it on: leave it unproven, the Check ignores it
+    proof = await proveReproduction({
+      runDir: ctx.runDir,
+      cleanTree: clean,
+      timeoutMs: ctx.options.checkTimeoutMs,
+      signal: signalFor(ctx),
+    });
+    if (!proof.proven) {
+      problems.push(
+        `repro exits ${proof.status} on the tree as the run found it (${ctx.runRel}/repro-baseline.log): it reproduces nothing. It must exit non-zero while the behaviour the Prompt describes is present.`
+      );
+    }
+    return problems;
+  };
+  const r = await runAgent(ctx, "reproducer", "reproduce", undefined, reproduceUserMessage(ctx.runRel), target);
+  ctx.run.ledger.record(ctx.state, {
+    step: "reproduce-proof",
+    status: proof.proven ? "ok" : "skipped",
+    note: proof.proven
+      ? `repro fails (exit ${proof.status}) on a clean copy of the tree as the run found it`
+      : clean
+        ? "no proven reproduction: the Check runs without it"
+        : "no clean copy of the tree (not in git): the reproduction stays unproven",
+  });
+  return r.ok && proof.proven;
+}
+
 // ---- harness steps ---------------------------------------------------------
 
-function runCheckStep(ctx: RunCtx, round: number, stepName: string): CheckRun {
+async function runCheckStep(ctx: RunCtx, round: number, stepName: string): Promise<CheckRun> {
+  await say(ctx, `team-solve: Check${stepName === "test" ? ` (round ${round})` : ` (${stepName})`}`);
   ensureHeadNote(ctx);
   const taskMd = ctx.run.ledger.read("task.md") ?? "";
   const changed = computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).changed;
   const task = parseTask(taskMd);
-  const r = runCheck({
+  const r = await runCheck({
     cwd: ctx.env.cwd,
     runDir: ctx.runDir,
     taskMd,
@@ -315,6 +525,7 @@ function runCheckStep(ctx: RunCtx, round: number, stepName: string): CheckRun {
     scopeSection: task.scope,
     isTrackedAtBase: (p) => trackedAtBase(ctx.env.cwd, ctx.runDir, p),
     exists: (p) => existsSync(join(ctx.env.cwd, p)),
+    signal: signalFor(ctx),
   });
   const scope = scopeReport({
     changed,
@@ -328,19 +539,18 @@ function runCheckStep(ctx: RunCtx, round: number, stepName: string): CheckRun {
   copyFileSync(join(ctx.runDir, "test-output.log"), join(ctx.runDir, `round-${round}-check.log`));
   writeFileSync(join(ctx.runDir, `round-${round}-status.txt`), r.status === 3 ? "none\n" : `${r.status}\n`);
   ctx.state.check = { kind: r.kind, status: r.status, round };
-  const outcome = r.status === 0 ? "passed" : r.status === 1 ? "FAILED" : "nothing to run";
+  const outcome = r.cancelled ? "cancelled" : r.status === 0 ? "passed" : r.status === 1 ? "FAILED" : "nothing to run";
   ctx.run.ledger.record(ctx.state, {
     step: stepName,
     round,
-    status: r.status === 1 ? "failed" : "ok",
+    status: r.cancelled ? "cancelled" : r.status === 1 ? "failed" : "ok",
     note: `${r.kind}: ${outcome}`,
   });
   return r;
 }
 
-async function stepTest(ctx: RunCtx, round: number, stepName = "test"): Promise<CheckRun> {
-  await say(ctx, `team-solve: Check${stepName === "test" ? ` (round ${round})` : ` (${stepName})`}`);
-  return runCheckStep(ctx, round, stepName);
+async function stepTest(ctx: RunCtx, round: number): Promise<CheckRun> {
+  return runCheckStep(ctx, round, "test");
 }
 
 async function stepReview(ctx: RunCtx, round: number, feedback?: string): Promise<Verdict> {
@@ -359,8 +569,10 @@ async function stepReview(ctx: RunCtx, round: number, feedback?: string): Promis
       ? ["your reply must start with the line `verdict: PASS` or `verdict: FAIL`, then the findings"]
       : []
   );
-  const verdict = parseVerdict(r.text);
+  const verdict: Verdict = r.ok && r.completed ? parseVerdict(r.text) : "none";
+  const body = r.text.trim() || "(no verdict: the reviewer's turn did not complete)\n";
   ctx.run.ledger.write("review.md", r.text);
+  ctx.run.ledger.append("notes.md", `\n## Review (round ${round})\n\n${body}\n`);
   ctx.state.review = verdict;
   ctx.run.ledger.saveState(ctx.state);
   return verdict;
@@ -370,7 +582,7 @@ async function stepJudge(ctx: RunCtx): Promise<Verdict> {
   const taskMd = ctx.run.ledger.read("task.md") ?? "";
   const ch = computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel);
   const kind = (ctx.run.ledger.read("check-kind.txt") ?? "judge").trim();
-  let msg = judgeUserMessage({
+  const msg = judgeUserMessage({
     taskMd,
     diff: ch.diff,
     checkLog: ctx.run.ledger.read("test-output.log") ?? "",
@@ -383,8 +595,10 @@ async function stepJudge(ctx: RunCtx): Promise<Verdict> {
       ? ["your reply must start with the line `verdict: PASS` or `verdict: FAIL`, then the reasons"]
       : []
   );
-  const verdict = parseVerdict(r.text);
+  const verdict: Verdict = r.ok && r.completed ? parseVerdict(r.text) : "none";
+  const body = r.text.trim() || "(no verdict: the judge's turn did not complete)\n";
   ctx.run.ledger.write("verdict.md", r.text);
+  ctx.run.ledger.append("notes.md", `\n## Judge\n\n${body}\n`);
   ctx.state.judge = verdict;
   ctx.run.ledger.saveState(ctx.state);
   return verdict;
@@ -403,16 +617,23 @@ function saveBest(ctx: RunCtx, round: number): void {
   });
 }
 
-function shouldRunJudge(ctx: RunCtx, check: CheckRun, repaired: boolean): boolean {
+function shouldRunJudge(
+  ctx: RunCtx,
+  check: { kind: string; status: CheckStatus },
+  repaired: boolean,
+  hasDeliverable: boolean
+): boolean {
   const kind = (ctx.run.ledger.read("check-kind.txt") ?? check.kind).trim();
   if (kind === "samples") return false;
-  if (check.status === 0 && !repaired && (ctx.state.review ?? "none") === "PASS") return false;
+  // A clean pass with a deliverable and an affirmative review needs no judge;
+  // with no deliverable the judge must affirm that no change was needed.
+  if (check.status === 0 && !repaired && ctx.state.review === "PASS" && hasDeliverable) return false;
   return true;
 }
 
 async function stepVerify(ctx: RunCtx, round: number): Promise<{ verdict: "PASS" | "FAIL"; check: CheckRun; keptBest: boolean }> {
   await say(ctx, "team-solve: verify");
-  let final = runCheckStep(ctx, round, "verify");
+  let final = await runCheckStep(ctx, round, "verify");
   let review: Verdict = ctx.state.review ?? "none";
   let judge: Verdict = ctx.state.judge ?? "none";
   let keptBest = false;
@@ -425,22 +646,307 @@ async function stepVerify(ctx: RunCtx, round: number): Promise<{ verdict: "PASS"
         status: "ok",
         note: `the final tree failed the Check; put back the round ${best.round} work that passed it (best.patch)`,
       });
-      final = runCheckStep(ctx, best.round, "recheck");
+      final = await runCheckStep(ctx, best.round, "recheck");
       review = best.review ?? "none";
       if (judge !== "none") judge = await stepJudge(ctx);
     }
   }
+  const deliverable = computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).changed.length > 0;
   let verdict: "PASS" | "FAIL";
   if (final.status === 1) verdict = "FAIL";
   else if (judge === "FAIL") verdict = "FAIL";
   else if (judge === "PASS") verdict = "PASS";
-  else verdict = final.status === 0 && review !== "FAIL" ? "PASS" : "FAIL";
+  else if (final.status === 0 && review === "PASS" && deliverable) verdict = "PASS";
+  else verdict = "FAIL";
   ctx.state.verdict = verdict;
   ctx.state.keptBest = keptBest;
   ctx.run.ledger.saveState(ctx.state);
   ctx.run.ledger.write("verdict-line.txt", `verdict: ${verdict}\n`);
   ctx.run.ledger.record(ctx.state, { step: "verify", status: verdict === "PASS" ? "ok" : "failed", note: `verdict: ${verdict}` });
   return { verdict, check: final, keptBest };
+}
+
+// ---- phase handlers --------------------------------------------------------
+
+function afterBaselinePhase(ctx: RunCtx): void {
+  if (ctx.options.directFirst) {
+    ctx.state.round = 0;
+    setPhase(ctx, "solve");
+  } else {
+    setPhase(ctx, "ideate");
+  }
+}
+
+async function phasePlan(ctx: RunCtx): Promise<void> {
+  await stepPlan(ctx);
+  stepSettle(ctx);
+  setPhase(ctx, "baseline");
+}
+
+async function phaseBaseline(ctx: RunCtx): Promise<void> {
+  const taskMd = ctx.run.ledger.read("task.md") ?? "";
+  const wantsRepro = parseCheck(taskMd, { hasSamples: hasSampleTests(ctx.env.cwd) }).wantsRepro;
+  const r = await runBaseline({
+    cwd: ctx.env.cwd,
+    runDir: ctx.runDir,
+    taskMd,
+    timeoutMs: ctx.options.checkTimeoutMs,
+    signal: signalFor(ctx),
+    keepTree: wantsRepro,
+  });
+  if (!r) {
+    ctx.run.ledger.record(ctx.state, { step: "baseline", status: "skipped", note: "not in git: no clean copy to run the Check on" });
+  } else {
+    if (r.cleanTree) writeFileSync(join(ctx.runDir, "baseline-note.txt"), "clean copy kept at baseline-tree for the reproduction\n");
+    const note =
+      r.status === 0
+        ? "the Check passes on the tree as found"
+        : r.status === 3
+          ? "nothing to run"
+          : "the Check FAILS before any change: the judge decides";
+    ctx.run.ledger.record(ctx.state, { step: "baseline", status: "ok", note });
+    writeFileSync(join(ctx.runDir, "baseline-note.txt"), `${note}\n`);
+  }
+  if (r?.cleanTree && wantsRepro) {
+    setPhase(ctx, "reproduce");
+    return;
+  }
+  removeCleanTree(ctx.env.cwd, ctx.runDir);
+  afterBaselinePhase(ctx);
+}
+
+async function phaseReproduce(ctx: RunCtx): Promise<void> {
+  await stepReproduce(ctx);
+  removeCleanTree(ctx.env.cwd, ctx.runDir);
+  afterBaselinePhase(ctx);
+}
+
+async function phaseIdeate(ctx: RunCtx): Promise<void> {
+  stepContext(ctx);
+  await stepIdeate(ctx);
+  ctx.state.round = 1;
+  setPhase(ctx, "solve");
+}
+
+async function phaseSolve(ctx: RunCtx): Promise<void> {
+  const round = ctx.state.round ?? 1;
+  const direct = round === 0;
+  const afterFailedDirect = !direct && Boolean(ctx.options.directFirst) && round === 1;
+  const feedback = ctx.state.feedback;
+  if (feedback) ctx.state.feedback = undefined;
+  await stepSolve(ctx, { direct, afterFailedDirect, round, feedback });
+  setPhase(ctx, "test");
+}
+
+function nextPhaseAfterTest(ctx: RunCtx, round: number, check: CheckRun): void {
+  if (round === 0 && check.status === 1) {
+    // the direct attempt did not pass: the team takes over
+    setPhase(ctx, "ideate");
+    return;
+  }
+  setPhase(ctx, "review");
+}
+
+async function phaseTest(ctx: RunCtx): Promise<void> {
+  const round = ctx.state.round ?? 1;
+  const check = await stepTest(ctx, round);
+  nextPhaseAfterTest(ctx, round, check);
+}
+
+function nextPhaseAfterReview(ctx: RunCtx, check: { status: CheckStatus } | undefined, review: Verdict): void {
+  const status = check?.status ?? 3;
+  const passed = status === 0 || status === 3;
+  if (passed && review !== "FAIL") {
+    setPhase(ctx, "judge");
+    return;
+  }
+  if (ctx.state.finalized) {
+    setPhase(ctx, "judge");
+    return;
+  }
+  if ((ctx.state.repairs ?? 0) >= ctx.options.rounds) {
+    setPhase(ctx, "finalize");
+    return;
+  }
+  setPhase(ctx, "repair");
+}
+
+async function phaseReview(ctx: RunCtx): Promise<void> {
+  const round = ctx.state.round ?? 1;
+  const check = ctx.state.check;
+  const review = await stepReview(ctx, round);
+  // Keep the last tree that passed the Check (the published fix for a correct
+  // solution overwritten by a later round).
+  if (check && check.status === 0) saveBest(ctx, round);
+  nextPhaseAfterReview(ctx, check, review);
+}
+
+async function phaseRepair(ctx: RunCtx): Promise<void> {
+  const repairs = ctx.state.repairs ?? 0;
+  const repairIndex = repairs + 1;
+  const before = ctx.run.ledger.read("changes.diff") ?? "";
+  const feedback = ctx.state.feedback;
+  if (feedback) {
+    ctx.state.feedback = undefined;
+    ctx.run.ledger.saveState(ctx.state);
+  }
+  await stepRepair(ctx, repairIndex, feedback);
+  ensureHeadNote(ctx);
+  const after = computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).diff;
+  ctx.state.repairs = repairIndex;
+  ctx.state.round = (ctx.state.round ?? 1) + 1;
+  ctx.run.ledger.saveState(ctx.state);
+  if (after === before) {
+    ctx.run.ledger.record(ctx.state, {
+      step: "repair",
+      round: ctx.state.round,
+      status: "skipped",
+      note: "no progress: the repair changed nothing; stopping the loop",
+    });
+    setPhase(ctx, "finalize");
+    return;
+  }
+  setPhase(ctx, "test");
+}
+
+async function phaseFinalize(ctx: RunCtx): Promise<void> {
+  if (ctx.state.finalized) {
+    setPhase(ctx, "judge");
+    return;
+  }
+  ctx.state.finalized = true;
+  await stepFinalize(ctx, ctx.state.round ?? 1);
+  ensureHeadNote(ctx);
+  ctx.state.round = (ctx.state.round ?? 1) + 1;
+  ctx.run.ledger.saveState(ctx.state);
+  setPhase(ctx, "test");
+}
+
+async function phaseJudge(ctx: RunCtx): Promise<void> {
+  const check = ctx.state.check ?? { kind: "judge", status: 3 as CheckStatus, round: ctx.state.round ?? 1 };
+  const repaired = (ctx.state.repairs ?? 0) > 0 || Boolean(ctx.state.finalized);
+  const deliverable = computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).changed.length > 0;
+  if (shouldRunJudge(ctx, check, repaired, deliverable)) await stepJudge(ctx);
+  setPhase(ctx, "verify");
+}
+
+async function phaseVerify(ctx: RunCtx): Promise<void> {
+  await stepVerify(ctx, ctx.state.round ?? 1);
+  setPhase(ctx, "done");
+}
+
+const PHASE_HANDLERS: Record<Phase, (ctx: RunCtx) => Promise<void>> = {
+  plan: phasePlan,
+  baseline: phaseBaseline,
+  reproduce: phaseReproduce,
+  ideate: phaseIdeate,
+  solve: phaseSolve,
+  test: phaseTest,
+  review: phaseReview,
+  repair: phaseRepair,
+  finalize: phaseFinalize,
+  judge: phaseJudge,
+  verify: phaseVerify,
+  done: async () => {},
+};
+
+async function drive(ctx: RunCtx): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    const phase = ctx.state.phase ?? "plan";
+    if (phase === "done") {
+      if (ctx.state.status === "running" || ctx.state.status === "stalled") {
+        ctx.state.status = "done";
+        ctx.run.ledger.saveState(ctx.state);
+      }
+      return;
+    }
+    if (isCancelled(ctx)) {
+      markCancelled(ctx);
+      return;
+    }
+    const handler = PHASE_HANDLERS[phase];
+    if (!handler) throw new Error(`unknown phase: ${phase}`);
+    await handler(ctx);
+  }
+  throw new Error("the run did not settle: too many phase transitions");
+}
+
+// ---- ownership: one run mutates the working tree at a time -----------------
+
+type ExecOutcome = "ok" | "cancelled" | "failed";
+
+// Own a run's execution: register its abort controller (so team_cancel can
+// abort it even while it waits for the tree), acquire the working-tree lock,
+// wire the caller's signal, run fn, and release everything. The result fn
+// computes is returned while the lock is still held, so a concurrent run
+// cannot change the tree between the last step and the reported file list.
+async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome: ExecOutcome; value?: T }> {
+  const root = resolve(ctx.env.cwd, ctx.env.runsDirRel);
+  const active: ActiveRun = { controller: new AbortController(), sessions: new Set() };
+  ctx.active = active;
+  activeRuns.set(ctx.run.id, active);
+  const onEnvAbort = (): void => active.controller.abort();
+  if (ctx.env.signal) {
+    if (ctx.env.signal.aborted) active.controller.abort();
+    else ctx.env.signal.addEventListener("abort", onEnvAbort, { once: true });
+  }
+  const cleanupActive = (): void => {
+    activeRuns.delete(ctx.run.id);
+    if (ctx.env.signal) ctx.env.signal.removeEventListener("abort", onEnvAbort);
+    ctx.active = undefined;
+  };
+
+  let lock: WorktreeLock | undefined;
+  try {
+    await say(ctx, "team-solve: waiting for the working tree", `run ${ctx.run.id}`);
+    lock = await acquireWorktreeLock(root, ctx.run.id, {
+      signal: signalFor(ctx),
+      timeoutMs: ctx.env.lockTimeoutMs ?? 0,
+      onWait: (h) => say(ctx, "team-solve: waiting for the working tree", h ? `held by run ${h.run} (pid ${h.pid})` : undefined),
+    });
+  } catch (e) {
+    cleanupActive();
+    if (e instanceof LockCancelledError || active.controller.signal.aborted) {
+      ctx.state.status = "cancelled";
+      ctx.state.verdict = "FAIL";
+      ctx.run.ledger.record(ctx.state, {
+        step: "lock",
+        status: "cancelled",
+        note: "cancelled while waiting for the working tree lock",
+      });
+      return { outcome: "cancelled" };
+    }
+    const msg = errMsg(e);
+    ctx.state.status = "failed";
+    ctx.state.verdict = ctx.state.verdict ?? "FAIL";
+    ctx.state.error = msg;
+    ctx.run.ledger.record(ctx.state, { step: "lock", status: "failed", note: msg });
+    return { outcome: "failed" };
+  }
+
+  if (ctx.state.status !== "done") {
+    ctx.state.status = "running";
+    ctx.state.error = undefined;
+    ctx.run.ledger.saveState(ctx.state);
+  }
+  let outcome: ExecOutcome = "ok";
+  let value: T | undefined;
+  try {
+    value = await fn();
+  } catch (e) {
+    const msg = errMsg(e);
+    ctx.state.status = "failed";
+    ctx.state.error = msg;
+    ctx.state.verdict = ctx.state.verdict ?? "FAIL";
+    ctx.run.ledger.record(ctx.state, { step: "error", status: "failed", note: msg });
+    outcome = "failed";
+    value = undefined;
+  } finally {
+    cleanupActive();
+    lock.release();
+  }
+  if (outcome === "ok" && (active.controller.signal.aborted || ctx.env.signal?.aborted)) outcome = "cancelled";
+  return { outcome, value };
 }
 
 // ---- public entry points ---------------------------------------------------
@@ -487,6 +993,7 @@ export function buildReport(ctx: RunCtx, files: string[], cancelled: boolean): s
   const verdict = s.verdict ?? "FAIL";
   lines.push(`team-solve ${cancelled ? "CANCELLED" : verdict} — run ${s.id}`);
   lines.push(`Run folder: ${ctx.runRel}/`);
+  if (s.phase && s.phase !== "done") lines.push(`Stopped at: ${s.phase} (steps: ${s.repairs ?? 0}/${ctx.options.rounds} repairs, round ${s.round ?? 0})`);
   if (s.check) {
     const cs = s.check.status === 0 ? "passed" : s.check.status === 1 ? "FAILED" : "nothing to run (judge decides)";
     lines.push(`Check: ${s.check.kind}, ${cs} (round ${s.check.round})`);
@@ -514,23 +1021,30 @@ export function buildReport(ctx: RunCtx, files: string[], cancelled: boolean): s
 }
 
 function finish(ctx: RunCtx, cancelled: boolean): SolveResult {
-  const changed = computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).changed.map((c) => c.path);
-  ctx.state.status = cancelled ? "cancelled" : "done";
-  ctx.run.ledger.saveState(ctx.state);
+  const s = ctx.state;
+  const changed = safeChanged(ctx);
+  if (cancelled) {
+    s.status = "cancelled";
+    if (s.verdict === undefined) s.verdict = "FAIL";
+  } else if (s.status !== "failed" && s.status !== "cancelled") {
+    s.status = "done";
+  }
+  if (s.verdict === undefined) s.verdict = "FAIL";
+  ctx.run.ledger.saveState(s);
   return {
-    run: ctx.state.id,
+    run: s.id,
     runRel: ctx.runRel,
     dir: ctx.runDir,
-    verdict: ctx.state.verdict ?? "FAIL",
-    status: ctx.state.status,
-    rounds: ctx.state.check?.round ?? 0,
-    check: ctx.state.check,
-    review: ctx.state.review,
-    judge: ctx.state.judge,
+    verdict: s.verdict,
+    status: s.status,
+    rounds: s.check?.round ?? 0,
+    check: s.check,
+    review: s.review,
+    judge: s.judge,
     files: changed,
-    cost: ctx.state.totalCost,
-    cancelled,
-    report: buildReport(ctx, changed, cancelled),
+    cost: s.totalCost,
+    cancelled: s.status === "cancelled",
+    report: buildReport(ctx, changed, s.status === "cancelled"),
   };
 }
 
@@ -546,157 +1060,257 @@ export async function solveTask(env: TeamEnv, input: SolveInput): Promise<SolveR
     prompt: input.task,
     options,
     now: env.now?.(),
+    capture: false,
   });
   const ctx = makeCtx(env, options, run);
-  let cancelled = false;
-  try {
-    await stepPlan(ctx);
-    stepSettle(ctx, { check: input.check, scope: input.scope });
-    stepBaseline(ctx);
-
-    let round = 0;
-    let check: CheckRun | undefined;
-    let repaired = false;
-    if (options.directFirst) {
-      await stepSolve(ctx, { direct: true, afterFailedDirect: false, round: 0 });
-      check = await stepTest(ctx, 0);
-    }
-    const teamPath = !check || (check.status !== 0 && check.status !== 3);
-    if (teamPath) {
-      stepContext(ctx);
-      await stepIdeate(ctx);
-      await stepSolve(ctx, {
-        direct: false,
-        afterFailedDirect: Boolean(options.directFirst),
-        round: 1,
-      });
-      round = 1;
-      check = await stepTest(ctx, round);
-    }
-    if (!check) throw new Error("internal: no Check ran");
-
-    for (;;) {
-      if (env.signal?.aborted) {
-        cancelled = true;
-        break;
-      }
-      await stepReview(ctx, round);
-      // Keep the last tree that passed the Check (the published fix for a
-      // correct solution overwritten by a later round).
-      if (check.status === 0) saveBest(ctx, round);
-      const passed = check.status === 0 || check.status === 3;
-      if (passed && ctx.state.review !== "FAIL") break;
-      if (round >= options.rounds) break;
-      const before = ctx.run.ledger.read("changes.diff") ?? "";
-      await stepRepair(ctx, round);
-      ensureHeadNote(ctx);
-      const after = computeChanges(env.cwd, ctx.runDir, env.runsDirRel).diff;
-      round += 1;
-      repaired = true;
-      if (after === before) {
-        ctx.run.ledger.record(ctx.state, {
-          step: "repair",
-          round,
-          status: "skipped",
-          note: "no progress: the repair changed nothing; stopping the loop",
-        });
-        break;
-      }
-      check = await stepTest(ctx, round);
-    }
-
-    if (!cancelled) {
-      if (env.signal?.aborted) cancelled = true;
-    }
-    if (!cancelled) {
-      if (shouldRunJudge(ctx, check, repaired)) await stepJudge(ctx);
-      await stepVerify(ctx, round);
-    }
-    ctx.state.check = ctx.state.check ?? { kind: check.kind, status: check.status, round };
-    if (cancelled) {
-      ctx.state.verdict = "FAIL";
-      ctx.state.status = "cancelled";
-      ctx.run.ledger.record(ctx.state, { step: "cancel", status: "cancelled", note: "cancelled before verify" });
-    }
-    return finish(ctx, cancelled);
-  } catch (e) {
-    ctx.state.status = "failed";
-    ctx.state.verdict = ctx.state.verdict ?? "FAIL";
-    ctx.state.error = errMsg(e);
-    ctx.run.ledger.record(ctx.state, { step: "error", status: "failed", note: errMsg(e) });
+  if (input.check?.trim() || input.scope?.length) {
+    ctx.state.overrides = {
+      ...(input.check?.trim() ? { check: input.check.trim() } : {}),
+      ...(input.scope && input.scope.length > 0 ? { scope: input.scope } : {}),
+    };
     ctx.run.ledger.saveState(ctx.state);
-    return finish(ctx, false);
   }
+  const owned = await runOwned(ctx, async () => {
+    captureBase(env.cwd, ctx.runDir, env.runsDirRel);
+    await drive(ctx);
+    return finish(ctx, isCancelled(ctx));
+  });
+  return owned.value ?? finish(ctx, owned.outcome === "cancelled");
 }
 
 // ---- single steps on an existing run --------------------------------------
 
-export type StepName = "plan" | "ideate" | "solve" | "review" | "repair" | "judge" | "verify";
+export type StepName =
+  | "plan"
+  | "reproduce"
+  | "ideate"
+  | "solve"
+  | "review"
+  | "repair"
+  | "finalize"
+  | "judge"
+  | "verify"
+  | "resume";
+
+export const STEP_NAMES: StepName[] = [
+  "plan",
+  "reproduce",
+  "ideate",
+  "solve",
+  "review",
+  "repair",
+  "finalize",
+  "judge",
+  "verify",
+  "resume",
+];
+
+// A run that is not active here but says "running" is stale (the process that
+// owned it crashed or was restarted): mark it so status tells the truth and
+// resume can pick it up.
+export function reconcileStale(cwd: string, runsDirRel: string): void {
+  const root = resolve(cwd, runsDirRel);
+  const holder = lockHolder(root);
+  for (const id of listRuns(cwd, runsDirRel)) {
+    if (activeRuns.has(id)) continue;
+    try {
+      const run = openRun(cwd, runsDirRel, id);
+      if (run.state.status !== "running") continue;
+      if (holder && holder.run === id) continue;
+      run.state.status = "stalled";
+      run.ledger.record(run.state, {
+        step: "reconcile",
+        status: "skipped",
+        note: "no active execution found for a running run; resume with team_run step resume",
+      });
+    } catch {}
+  }
+}
+
+export async function resumeRun(env: TeamEnv, runId: string): Promise<{ ok: boolean; report: string }> {
+  if (!isValidRunId(runId)) throw new Error(`invalid run id: ${runId}`);
+  reconcileStale(env.cwd, env.runsDirRel);
+  const run = openRun(env.cwd, env.runsDirRel, runId);
+  if (activeRuns.has(runId)) {
+    return { ok: false, report: `Run ${runId} is already active in this process.` };
+  }
+  if (run.state.phase === "done") {
+    return { ok: run.state.verdict === "PASS", report: `Run ${runId} is already done.\n${statusReport(env.cwd, env.runsDirRel, runId)}` };
+  }
+  const ctx = makeCtx(env, { ...env.options, ...run.state.options }, run);
+  const owned = await runOwned(ctx, async () => {
+    reloadState(ctx);
+    ctx.run.ledger.record(ctx.state, {
+      step: "resume",
+      status: "ok",
+      note: `resuming from phase ${ctx.state.phase ?? "plan"}`,
+    });
+    await drive(ctx);
+    return finish(ctx, isCancelled(ctx));
+  });
+  const finished = owned.value ?? finish(ctx, owned.outcome === "cancelled");
+  return { ok: finished.verdict === "PASS" && !finished.cancelled, report: finished.report };
+}
 
 export async function runStep(
   env: TeamEnv,
   input: { run: string; step: StepName; feedback?: string }
 ): Promise<{ ok: boolean; report: string }> {
+  if (!STEP_NAMES.includes(input.step)) throw new Error(`unknown step: ${String(input.step)}`);
+  if (input.step === "resume") return resumeRun(env, input.run);
   const run = openRun(env.cwd, env.runsDirRel, input.run);
+  if (activeRuns.has(run.id)) throw new Error(`run ${run.id} is already active in this process`);
   const ctx = makeCtx(env, { ...env.options, ...run.state.options }, run);
-  const round = ctx.state.check?.round ?? 0;
   const feedback = input.feedback?.trim() || undefined;
-  if (feedback) {
-    ctx.run.ledger.append("notes.md", `\n## Feedback\n\n${feedback}\n`);
-  }
+  let ok = false;
   let note = "";
-  switch (input.step) {
-    case "plan": {
-      const ok = await stepPlan(ctx);
-      stepSettle(ctx);
-      stepBaseline(ctx);
-      note = ok ? "the planner filled task.md, plan.md and notes.md" : "the planner's files did not meet the targets; settle filled what it could";
-      break;
-    }
-    case "ideate": {
-      stepContext(ctx);
-      const r = await stepIdeate(ctx);
-      note = `ideator A: ${r.a ? "ok" : "failed"}; ideator B: ${r.b ? "ok" : "failed"} (proposal-a.md, proposal-b.md)`;
-      break;
-    }
-    case "solve": {
-      const ok = await stepSolve(ctx, { direct: false, afterFailedDirect: false, round: round + 1, feedback });
-      const chk = await stepTest(ctx, round + 1);
-      note = `solver: ${ok ? "targets met" : "did not change the tree"}; Check: ${chk.kind} ${chk.status === 0 ? "passed" : chk.status === 1 ? "FAILED" : "nothing to run"}`;
-      break;
-    }
-    case "review": {
-      const v = await stepReview(ctx, Math.max(1, round), feedback);
-      note = `reviewer verdict: ${v}`;
-      if (v !== "FAIL" && ctx.state.check?.status === 0) saveBest(ctx, Math.max(1, round));
-      break;
-    }
-    case "repair": {
-      const ok = await stepRepair(ctx, Math.max(1, round), feedback);
-      const chk = await stepTest(ctx, round + 1);
-      note = `repairer: ${ok ? "targets met" : "did not meet its targets"}; Check: ${chk.kind} ${chk.status === 0 ? "passed" : chk.status === 1 ? "FAILED" : "nothing to run"}`;
-      break;
-    }
-    case "judge": {
-      const v = await stepJudge(ctx);
-      note = `judge verdict: ${v}`;
-      break;
-    }
-    case "verify": {
-      const r = await stepVerify(ctx, round);
-      ctx.state.status = "done";
+  const owned = await runOwned(ctx, async () => {
+    reloadState(ctx);
+    if (feedback) {
+      ctx.run.ledger.append("notes.md", `\n## Feedback\n\n${feedback}\n`);
+      ctx.state.feedback = feedback;
       ctx.run.ledger.saveState(ctx.state);
-      note = `verdict: ${r.verdict}${r.keptBest ? " (best passing tree put back)" : ""}`;
-      break;
     }
-    default:
-      throw new Error(`unknown step: ${String((input as { step?: unknown }).step)}`);
-  }
-  const files = computeChanges(env.cwd, ctx.runDir, env.runsDirRel).changed.map((c) => c.path);
-  return { ok: ctx.state.status !== "failed", report: `${note}\n${buildReport(ctx, files, false)}` };
+    const round = ctx.state.round ?? 0;
+    switch (input.step) {
+      case "plan": {
+        const planned = await stepPlan(ctx);
+        stepSettle(ctx);
+        if (run.state.overrides) ctx.run.ledger.saveState(ctx.state);
+        const taskMd = ctx.run.ledger.read("task.md") ?? "";
+        const wantsRepro = parseCheck(taskMd, { hasSamples: hasSampleTests(ctx.env.cwd) }).wantsRepro;
+        const base = await runBaseline({
+          cwd: ctx.env.cwd,
+          runDir: ctx.runDir,
+          taskMd,
+          timeoutMs: ctx.options.checkTimeoutMs,
+          signal: signalFor(ctx),
+          keepTree: wantsRepro,
+        });
+        removeCleanTree(ctx.env.cwd, ctx.runDir);
+        ctx.run.ledger.record(ctx.state, {
+          step: "plan",
+          status: planned ? "ok" : "failed",
+          note: planned
+            ? "the planner filled task.md, plan.md and notes.md"
+            : "the planner's files did not meet the targets; settle filled what it could",
+        });
+        ok = planned;
+        note = planned
+          ? "the planner filled task.md, plan.md and notes.md"
+          : "the planner's files did not meet the targets; settle filled what it could";
+        afterBaselinePhase(ctx);
+        break;
+      }
+      case "reproduce": {
+        const treePath = join(ctx.runDir, "baseline-tree");
+        const base = (ctx.run.ledger.read("base.txt") ?? "").trim();
+        let clean: string | null = existsSync(treePath) ? treePath : null;
+        if (!clean && base) clean = createCleanTree(ctx.env.cwd, ctx.runDir, base);
+        const reproduced = await stepReproduce(ctx);
+        removeCleanTree(ctx.env.cwd, ctx.runDir);
+        ok = reproduced;
+        note = reproduced ? "the reproduction was written and proven on the clean tree" : "no proven reproduction was produced";
+        break;
+      }
+      case "ideate": {
+        stepContext(ctx);
+        const r = await stepIdeate(ctx);
+        ctx.state.round = Math.max(1, round);
+        ok = r.a || r.b;
+        note = `ideator A: ${r.a ? "ok" : "failed"}; ideator B: ${r.b ? "ok" : "failed"} (proposal-a.md, proposal-b.md)`;
+        setPhase(ctx, "solve");
+        break;
+      }
+      case "solve": {
+        const r = Math.max(1, round);
+        ctx.state.round = r;
+        const solved = await stepSolve(ctx, { direct: false, afterFailedDirect: false, round: r, feedback });
+        const chk = await stepTest(ctx, r);
+        note = `solver: ${solved ? "targets met" : "did not meet its targets"}; Check: ${chk.kind} ${chk.status === 0 ? "passed" : chk.status === 1 ? "FAILED" : "nothing to run"}`;
+        ok = solved;
+        nextPhaseAfterTest(ctx, r, chk);
+        break;
+      }
+      case "review": {
+        const r = Math.max(1, round);
+        const v = await stepReview(ctx, r, feedback);
+        note = `reviewer verdict: ${v}`;
+        const check = ctx.state.check;
+        if (v !== "FAIL" && check?.status === 0) saveBest(ctx, r);
+        ok = v === "PASS";
+        nextPhaseAfterReview(ctx, check, v);
+        break;
+      }
+      case "repair": {
+        const repairs = ctx.state.repairs ?? 0;
+        const repaired = await stepRepair(ctx, repairs + 1, feedback);
+        ensureHeadNote(ctx);
+        ctx.state.repairs = repairs + 1;
+        const r = Math.max(1, round) + 1;
+        ctx.state.round = r;
+        const chk = await stepTest(ctx, r);
+        note = `repairer: ${repaired ? "targets met" : "did not meet its targets"}; Check: ${chk.kind} ${chk.status === 0 ? "passed" : chk.status === 1 ? "FAILED" : "nothing to run"}`;
+        ok = repaired;
+        setPhase(ctx, "review");
+        break;
+      }
+      case "finalize": {
+        if (!ctx.state.finalized) {
+          ctx.state.finalized = true;
+          await stepFinalize(ctx, Math.max(1, round));
+          ensureHeadNote(ctx);
+        }
+        const r = Math.max(1, round) + 1;
+        ctx.state.round = r;
+        const chk = await stepTest(ctx, r);
+        note = `finalize turn done; Check: ${chk.kind} ${chk.status === 0 ? "passed" : chk.status === 1 ? "FAILED" : "nothing to run"}`;
+        ok = chk.status === 0;
+        setPhase(ctx, "review");
+        break;
+      }
+      case "judge": {
+        const v = await stepJudge(ctx);
+        note = `judge verdict: ${v}`;
+        ok = v === "PASS";
+        setPhase(ctx, "verify");
+        break;
+      }
+      case "verify": {
+        const r = await stepVerify(ctx, Math.max(1, round));
+        note = `verdict: ${r.verdict}${r.keptBest ? " (best passing tree put back)" : ""}`;
+        ok = r.verdict === "PASS";
+        setPhase(ctx, "done");
+        break;
+      }
+      default:
+        throw new Error(`unknown step: ${String((input as { step?: unknown }).step)}`);
+    }
+    // A manual step that did not reach the verdict leaves the run resumable,
+    // not done: its old verdict no longer applies.
+    if (ctx.state.phase === "done") {
+      if (ctx.state.status !== "failed" && ctx.state.status !== "cancelled") {
+        ctx.state.status = "done";
+        ctx.run.ledger.saveState(ctx.state);
+      }
+    } else {
+      ctx.state.verdict = undefined;
+      if (ctx.state.status !== "failed" && ctx.state.status !== "cancelled") {
+        ctx.state.status = "stalled";
+        ctx.run.ledger.saveState(ctx.state);
+      }
+    }
+    const files = safeChanged(ctx);
+    return { ok, note, report: `${note}\n${buildReport(ctx, files, ctx.state.status === "cancelled")}` };
+  });
+  if (owned.value) return { ok: owned.outcome === "ok" ? owned.value.ok : false, report: owned.value.report };
+  if (owned.outcome === "cancelled") ok = false;
+  const files = safeChanged(ctx);
+  return { ok: false, report: `${note}\n${buildReport(ctx, files, ctx.state.status === "cancelled")}` };
 }
 
 export function statusReport(cwd: string, runsDirRel: string, runId?: string): string {
+  reconcileStale(cwd, runsDirRel);
   if (!runId) {
     const runs = listRuns(cwd, runsDirRel);
     if (runs.length === 0) return "No team-solve runs in this project yet.";
@@ -705,7 +1319,8 @@ export function statusReport(cwd: string, runsDirRel: string, runId?: string): s
       try {
         const s = openRun(cwd, runsDirRel, id).state;
         const c = s.check ? `Check ${s.check.kind} ${s.check.status === 0 ? "passed" : s.check.status === 1 ? "FAILED" : "none"}` : "no Check yet";
-        lines.push(`- ${id}: ${s.verdict ?? s.status} (${c}; review ${s.review ?? "n/a"}; judge ${s.judge ?? "n/a"})`);
+        const tail = s.status === "stalled" ? `; stalled at ${s.phase ?? "?"} — resume with team_run step resume` : "";
+        lines.push(`- ${id}: ${s.verdict ?? s.status} (${c}; review ${s.review ?? "n/a"}; judge ${s.judge ?? "n/a"})${s.status === "stalled" ? " [stalled]" : ""}${tail}`);
       } catch {
         lines.push(`- ${id}: (unreadable state)`);
       }
@@ -716,13 +1331,15 @@ export function statusReport(cwd: string, runsDirRel: string, runId?: string): s
   const s = run.state;
   const lines: string[] = [];
   lines.push(`Run ${s.id} — ${s.verdict ?? s.status}`);
+  lines.push(`Status: ${s.status}${s.phase ? `; next phase: ${s.phase}` : ""}`);
+  if (s.status === "stalled") lines.push("Resume with team_run({ step: \"resume\" }).");
   lines.push(`Task: ${s.prompt.split(/\r?\n/)[0].slice(0, 200)}`);
   lines.push(`Folder: ${runsDirRel}/${s.id}/`);
   if (s.check) lines.push(`Last Check: ${s.check.kind}, status ${s.check.status === 3 ? "none" : s.check.status} (round ${s.check.round})`);
   lines.push(`Review: ${s.review ?? "not run"}; Judge: ${s.judge ?? "not run"}`);
   if (s.best) lines.push(`Best passing tree: round ${s.best.round} (${s.best.files} files)`);
   if (s.keptBest) lines.push("Kept: the best passing tree was put back at verify.");
-  lines.push(`Options: rounds=${s.options.rounds}, directFirst=${s.options.directFirst}`);
+  lines.push(`Options: rounds=${s.options.rounds}, directFirst=${s.options.directFirst}; repairs ${s.repairs ?? 0}/${s.options.rounds}, round ${s.round ?? 0}`);
   if (s.totalCost) lines.push(`Cost so far: $${s.totalCost.toFixed(4)}`);
   lines.push("Steps:");
   for (const st of s.steps) {
@@ -734,24 +1351,50 @@ export function statusReport(cwd: string, runsDirRel: string, runId?: string): s
 }
 
 export async function cancelRun(env: TeamEnv, runId?: string): Promise<string> {
-  const ids = runId ? [runId] : [...activeSessions.keys()];
-  let n = 0;
+  const ids = runId ? [runId] : [...activeRuns.keys()];
+  let aborted = 0;
+  let interrupted = 0;
   for (const id of ids) {
-    for (const sid of activeSessionIds(id)) {
+    const a = activeRuns.get(id);
+    if (!a) continue;
+    if (!a.controller.signal.aborted) {
+      a.controller.abort();
+      aborted++;
+    }
+    for (const sid of [...a.sessions]) {
       await env.runtime.interrupt(sid);
-      n++;
+      interrupted++;
     }
   }
-  if (runId) {
+  // Persisted runs that are not executing here cannot be aborted, but a
+  // stalled/failed one (no live lock holder) can be marked cancelled.
+  const root = resolve(env.cwd, env.runsDirRel);
+  const holder = lockHolder(root);
+  const targets = runId ? [runId] : listRuns(env.cwd, env.runsDirRel);
+  let marked = 0;
+  for (const id of targets) {
+    if (activeRuns.has(id)) continue;
+    if (holder && holder.run === id) continue; // another live process owns this run
     try {
-      const run = openRun(env.cwd, env.runsDirRel, runId);
-      if (run.state.status === "running") {
+      if (!isValidRunId(id)) continue;
+      const run = openRun(env.cwd, env.runsDirRel, id);
+      if (run.state.status === "running" || run.state.status === "stalled") {
         run.state.status = "cancelled";
-        run.ledger.record(run.state, { step: "cancel", status: "cancelled", note: `cancelled from chat (${n} active role session(s) interrupted)` });
+        run.state.verdict = "FAIL";
+        run.ledger.record(run.state, {
+          step: "cancel",
+          status: "cancelled",
+          note: "cancelled from chat (no active execution in this process)",
+        });
+        marked++;
       }
     } catch {}
   }
-  return n > 0 ? `Interrupted ${n} active role session(s)${runId ? ` of run ${runId}` : ""}.` : "No active role sessions to interrupt.";
+  const parts: string[] = [];
+  if (aborted > 0) parts.push(`aborted ${aborted} active run(s)`);
+  if (interrupted > 0) parts.push(`interrupted ${interrupted} active role session(s)`);
+  if (marked > 0) parts.push(`marked ${marked} inactive run(s) cancelled`);
+  return parts.length > 0 ? `${parts.join("; ")}${runId ? ` of run ${runId}` : ""}.` : "No active role sessions to interrupt.";
 }
 
 export function roleInstructions(roleId: RoleId | "architect"): string {
@@ -771,5 +1414,7 @@ export function roleInstructions(roleId: RoleId | "architect"): string {
       return REPAIRER_INSTRUCTIONS;
     case "judge":
       return JUDGE_INSTRUCTIONS;
+    case "reproducer":
+      return REPRODUCER_INSTRUCTIONS;
   }
 }

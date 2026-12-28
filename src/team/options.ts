@@ -2,6 +2,9 @@
 // Plugin options, read from the object form in opencode.json(c), plus the
 // per-call overrides team_solve accepts.
 
+import { existsSync, readdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+
 export interface TeamSolveOptions {
   /** Where run folders live, relative to the project root. Self-gitignored. */
   runsDir: string;
@@ -30,15 +33,38 @@ export const DEFAULT_OPTIONS: TeamSolveOptions = {
 
 export const MAX_ROUNDS = 10;
 
-function normalizeRunsDir(raw: unknown): string {
+// A runs root must be a dedicated folder: relative, inside the project, not
+// the project itself and not a source folder that already holds other files.
+const RUNS_ROOT_ENTRIES = new Set([".gitignore", ".lock", "untracked-base"]);
+
+function looksLikeRunsRoot(cwd: string, rel: string): boolean {
+  const abs = resolve(cwd, rel);
+  if (abs === resolve(cwd)) return false;
+  if (!existsSync(abs)) return true;
+  try {
+    for (const entry of readdirSync(abs)) {
+      if (RUNS_ROOT_ENTRIES.has(entry)) continue;
+      // a previous run folder or one of the lock/tmp entries
+      if (entry.startsWith(".")) continue;
+      if (existsSync(join(abs, entry, "state.json"))) continue;
+      return false;
+    }
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+function normalizeRunsDir(raw: unknown, cwd?: string): string {
   if (typeof raw !== "string") return DEFAULT_OPTIONS.runsDir;
   const s = raw
     .trim()
     .replace(/^\.\//, "")
     .replace(/\/+$/, "");
-  if (!s || s.startsWith("/") || s.split("/").includes("..") || s === ".git" || s.startsWith(".git/")) {
+  if (!s || s === "." || s.startsWith("/") || s.split("/").includes("..") || s === ".git" || s.startsWith(".git/")) {
     return DEFAULT_OPTIONS.runsDir;
   }
+  if (cwd && !looksLikeRunsRoot(cwd, s)) return DEFAULT_OPTIONS.runsDir;
   return s;
 }
 
@@ -48,10 +74,10 @@ function intIn(raw: unknown, fallback: number, min: number, max: number): number
   return Math.min(max, Math.max(min, Math.round(n)));
 }
 
-export function parseOptions(raw: unknown): TeamSolveOptions {
+export function parseOptions(raw: unknown, cwd?: string): TeamSolveOptions {
   const r = (raw ?? {}) as Record<string, unknown>;
   const out: TeamSolveOptions = {
-    runsDir: normalizeRunsDir(r.runsDir),
+    runsDir: normalizeRunsDir(r.runsDir, cwd),
     rounds: intIn(r.rounds, DEFAULT_OPTIONS.rounds, 0, MAX_ROUNDS),
     checkTimeoutMs: intIn(r.checkTimeoutMs, DEFAULT_OPTIONS.checkTimeoutMs, 5_000, 2 * 60 * 60 * 1000),
     roleTimeoutMs: intIn(r.roleTimeoutMs, DEFAULT_OPTIONS.roleTimeoutMs, 60_000, 4 * 60 * 60 * 1000),
