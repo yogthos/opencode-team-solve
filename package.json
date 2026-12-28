@@ -1,58 +1,42 @@
 {
-  "name": "opencode-mesh",
-  "version": "1.2.0",
-  "description": "A free plugin that enables agent-to-agent native communication between any OpenCode sessions.",
-  "author": "divisionseven",
+  "name": "opencode-team-solve",
+  "version": "0.1.0",
+  "description": "An OpenCode plugin: chat with an architect that runs a ledger-based team (planner, ideators, solver, reviewer, repairer, judge) in fresh-context child sessions, and checks the work before it passes.",
   "license": "MIT",
-  "homepage": "https://github.com/divisionseven/opencode-mesh",
+  "homepage": "https://github.com/yogthos/opencode-team-solve",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/divisionseven/opencode-mesh.git"
-  },
-  "bugs": {
-    "url": "https://github.com/divisionseven/opencode-mesh/issues"
-  },
-  "documentation": {
-    "url": "https://github.com/divisionseven/opencode-mesh/blob/main/docs/index.md"
-  },
-  "changelog": {
-    "url": "https://github.com/divisionseven/opencode-mesh/blob/main/CHANGELOG.md"
+    "url": "git+https://github.com/yogthos/opencode-team-solve.git"
   },
   "keywords": [
     "opencode",
-    "mesh",
-    "session",
-    "ipc",
-    "prompt-async",
-    "xdg",
-    "tui-identical",
-    "opencode-plugin"
+    "opencode-plugin",
+    "multi-agent",
+    "subagents",
+    "team-solve",
+    "ledger"
   ],
   "engines": {
-    "opencode": ">=1.3.13",
+    "opencode": ">=2.6.7",
     "node": ">=22"
   },
   "type": "module",
-  "main": "./dist/plugin/opencode-mesh.js",
-  "types": "./dist/plugin/opencode-mesh.d.ts",
-  "bin": {
-    "opencode-mesh": "bin/cli.js"
-  },
+  "main": "./dist/plugin/team-solve.js",
+  "types": "./dist/plugin/team-solve.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/plugin/opencode-mesh.d.ts",
-      "import": "./dist/plugin/opencode-mesh.js"
+      "types": "./dist/plugin/team-solve.d.ts",
+      "import": "./dist/plugin/team-solve.js"
     },
-    "./server": {
-      "types": "./dist/plugin/opencode-mesh-v2.d.ts",
-      "import": "./dist/plugin/opencode-mesh-v2.js"
+    "./team-solve": {
+      "types": "./dist/plugin/team-solve.d.ts",
+      "import": "./dist/plugin/team-solve.js"
     }
   },
   "files": [
     "dist",
     "LICENSE",
     "README.md",
-    "CHANGELOG.md",
     "skills"
   ],
   "scripts": {
@@ -60,26 +44,19 @@
     "typecheck": "tsc --noEmit && tsc -p tsconfig.plugin.json --noEmit && tsc -p tsconfig.tests.json --noEmit",
     "test": "vitest run",
     "coverage": "vitest run --coverage",
-    "harness": "bash scripts/verify-mesh-harness.sh",
-    "gc": "node dist/gc.js",
-    "prepublishOnly": "node scripts/gen-version.js && bash scripts/check-todo-publish.sh && npm run typecheck && npm run build"
+    "prepublishOnly": "node scripts/gen-version.js && npm run typecheck && npm run build"
   },
   "dependencies": {
-    "@opencode-ai/plugin": "^1.18.30",
-    "@opencode-ai/sdk": "^1.4.10",
-    "@opencode/plugin": "2.0.26"
+    "@opencode/plugin": "2.6.7"
   },
   "devDependencies": {
     "@types/node": "^26.5.1",
     "@vitest/coverage-v8": "^4.1.11",
-    "tsx": "^4.19.0",
     "typescript": "^7.0.2",
     "vitest": "^4.1.11"
   },
   "private": false,
   "publishConfig": {
     "access": "public"
-  },
-  "copyright": "Copyright (c) 2026 DIVISION 7 | MI-7 (@divisionseven)",
-  "funding": "https://github.com/sponsors/divisionseven"
+  }
 }

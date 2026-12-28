@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
-# Copyright (c) 2026 DIVISION 7 | MI-7 (@divisionseven)
 # SPDX-License-Identifier: MIT
-# Owns version parity: src/version.ts VERSION equals package.json version.
-# BUILD_STAMP shape plus build-script ownership via gen-version.js. Boot-line behavior stays in vitest.
+# Version parity: src/version.ts VERSION equals package.json version, the build
+# stamp has the generated shape, and the build script owns the generation.
 set -euo pipefail
 ROOT="${1:-${CHECK_ROOT:-.}}"
 cd "$ROOT"
-pkg_ver=$(node -e "console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).version)" 2>/dev/null || python3 -c "import json;print(json.load(open('package.json'))['version'])")
+pkg_ver=$(node -e "console.log(JSON.parse(require('fs').readFileSync('package.json','utf8')).version)")
 ver_src=$(cat src/version.ts 2>/dev/null || echo "")
 printf '%s\n' "$ver_src" | grep -q "VERSION = \"$pkg_ver\"" || { echo "VERSION_PARITY_FAIL: src/version.ts lacks VERSION \"$pkg_ver\"" >&2; exit 1; }
-if printf '%s\n' "$ver_src" | grep -q "0\.1\.1"; then echo "VERSION_PARITY_FAIL: stale 0.1.1 literal in src/version.ts" >&2; exit 1; fi
 stamp_line=$(printf '%s\n' "$ver_src" | grep "BUILD_STAMP" | head -n 1 || true)
 stamp=$(printf '%s\n' "$stamp_line" | sed -n 's/.*"\([^"]*\)".*/\1/p')
 if ! printf '%s\n' "$stamp" | grep -qE "^[0-9]+\.[0-9]+\.[0-9]+\+([0-9a-f]{7}(-dirty)?|nogit)\.[0-9]{8}T[0-9]{6}Z$"; then

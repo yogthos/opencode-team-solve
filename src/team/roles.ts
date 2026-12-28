@@ -1,0 +1,116 @@
+// SPDX-License-Identifier: MIT
+// The team's roles. Each role is an OpenCode subagent: its own hidden agent
+// with its own permissions, run in a fresh child session per turn. Tool-less
+// roles have every tool denied so they can only read what the harness puts in
+// their prompt and answer — an agent ideator with tools did the task itself
+// instead of proposing.
+
+export type RoleId = "planner" | "ideator-a" | "ideator-b" | "solver" | "reviewer" | "repairer" | "judge";
+
+export const ARCHITECT_AGENT_ID = "architect";
+
+export interface PermissionRule {
+  action: string;
+  resource: string;
+  effect: "allow" | "deny" | "ask";
+}
+
+export interface AgentSpec {
+  id: string;
+  mode: "primary" | "subagent" | "all";
+  hidden: boolean;
+  color: string;
+  description: string;
+  permissions: PermissionRule[];
+}
+
+export interface RoleSpec {
+  id: RoleId;
+  agentId: string;
+  title: string;
+  color: string;
+  /** GVS5H: generative roles run warmer than executive ones. */
+  temperature: number;
+  tools: "none" | "read-only" | "full";
+}
+
+export const ROLES: Record<RoleId, RoleSpec> = {
+  planner: { id: "planner", agentId: "team-planner", title: "Planner", color: "#7aa2f7", temperature: 0.3, tools: "read-only" },
+  "ideator-a": { id: "ideator-a", agentId: "team-ideator-a", title: "Ideator A", color: "#9ece6a", temperature: 0.4, tools: "none" },
+  "ideator-b": { id: "ideator-b", agentId: "team-ideator-b", title: "Ideator B", color: "#73daca", temperature: 0.4, tools: "none" },
+  solver: { id: "solver", agentId: "team-solver", title: "Solver", color: "#e0af68", temperature: 0.2, tools: "full" },
+  reviewer: { id: "reviewer", agentId: "team-reviewer", title: "Reviewer", color: "#bb9af7", temperature: 0.2, tools: "none" },
+  repairer: { id: "repairer", agentId: "team-repairer", title: "Repairer", color: "#f7768e", temperature: 0.2, tools: "full" },
+  judge: { id: "judge", agentId: "team-judge", title: "Judge", color: "#c0caf5", temperature: 0.2, tools: "none" },
+};
+
+export const ROLE_IDS = Object.keys(ROLES) as RoleId[];
+
+export function rolePermissions(role: RoleId, runsDirRel: string, cwd: string): PermissionRule[] {
+  const spec = ROLES[role];
+  const runGlob = `${runsDirRel}/**`;
+  const runAbs = `${cwd.replace(/\/+$/, "")}/${runsDirRel}/**`;
+  if (spec.tools === "none") return [{ action: "*", resource: "*", effect: "deny" }];
+  if (spec.tools === "read-only") {
+    return [
+      { action: "*", resource: "*", effect: "deny" },
+      { action: "read", resource: "*", effect: "allow" },
+      { action: "glob", resource: "*", effect: "allow" },
+      { action: "grep", resource: "*", effect: "allow" },
+      { action: "edit", resource: runGlob, effect: "allow" },
+      { action: "edit", resource: runAbs, effect: "allow" },
+      { action: "write", resource: runGlob, effect: "allow" },
+      { action: "write", resource: runAbs, effect: "allow" },
+    ];
+  }
+  // Full-tool roles change the tree; they may not launch agents or start runs.
+  return [
+    { action: "subagent", resource: "*", effect: "deny" },
+    { action: "team_*", resource: "*", effect: "deny" },
+  ];
+}
+
+// The architect is the person's agent: it reads and runs the team, it does not
+// edit the project itself (mechanism, not just policy: edit/write are denied).
+export function architectPermissions(): PermissionRule[] {
+  return [
+    { action: "edit", resource: "*", effect: "deny" },
+    { action: "subagent", resource: "*", effect: "deny" },
+  ];
+}
+
+export function temperatures(enabled: boolean): Record<string, number> {
+  if (!enabled) return {};
+  const out: Record<string, number> = {};
+  for (const id of ROLE_IDS) out[ROLES[id].agentId] = ROLES[id].temperature;
+  return out;
+}
+
+export function agentSpecs(opts: { runsDirRel: string; cwd: string }): AgentSpec[] {
+  const specs: AgentSpec[] = [
+    {
+      id: ARCHITECT_AGENT_ID,
+      mode: "all",
+      hidden: false,
+      color: "#ff9e64",
+      description: "Architect: talks with you and runs the team-solve roles (planner, ideators, solver, reviewer, repairer, judge) through team_solve",
+      permissions: architectPermissions(),
+    },
+  ];
+  for (const id of ROLE_IDS) {
+    const r = ROLES[id];
+    specs.push({
+      id: r.agentId,
+      mode: "subagent",
+      hidden: true,
+      color: r.color,
+      description: `team-solve role: ${r.title} (${r.tools === "none" ? "no tools" : r.tools === "read-only" ? "read-only" : "full tools"})`,
+      permissions: rolePermissions(id, opts.runsDirRel, opts.cwd),
+    });
+  }
+  return specs;
+}
+
+// Role agent ids a run may use; team_* tools are denied to roles, so only the
+// architect (or a person) starts a run.
+export const ROLE_AGENT_IDS = ROLE_IDS.map((id) => ROLES[id].agentId);
