@@ -155,19 +155,26 @@ prompt names, else `.`), so a run never stalls on its plan.
   A second run waits for the tree (cancellable), reloads persisted state after
   acquiring the lock, and so never attributes, mixes, resets or deletes another
   run's work. Run folders are allocated atomically, run ids cannot escape the
-  runs root (lexically or through a symlink), and a runs dir must be a
-  dedicated folder.
-- **Cancellation**: every active run owns an abort controller and a watcher on
-  `<run>/cancel-request`. `team_cancel` aborts local runs at once (including a
-  run waiting for the lock or one starting a role session: a late session is
-  interrupted before it is prompted) and interrupts their role sessions; a run
-  held by *another* OpenCode process gets a cancel-request file in its run
-  folder, which that process's watcher observes — it aborts, kills any Check
-  process group through the combined signal, and ends `cancelled`. A run
-  externally marked cancelled while waiting is never changed back to
-  `running`. Manual steps (`solve`, `repair`, `finalize`) check cancellation
-  before their Check. An explicit `resume` or manual step clears a stale
-  request.
+  runs root (lexically or through a symlink), and the runs root itself must
+  physically live inside the project (a symlinked runs dir pointing elsewhere
+  is refused before any ledger, lock or request is written).
+- **Cancellation**: every active run owns an abort controller (keyed by the
+  canonical project root plus the run id, so identical run ids under two
+  project roots never share ownership), a watcher on `<run>/cancel-request`,
+  and a combined signal that kills any Check process group. `team_cancel`
+  aborts local runs at once (including a run waiting for the lock, a run
+  starting a role session, and a manual step on a previously finished run —
+  any execution persists status `running` until it ends) and interrupts their
+  role sessions. Every nonterminal target gets a durable cancel-request — the
+  run holding the lock, a run waiting behind another run, a manual step, or a
+  stalled run — and the process that owns it watches that file and aborts; a
+  run with no live lock holder is also marked cancelled directly. Cancellation
+  commits `cancelled`/`FAIL` before clearing the request (a crash leaves one or
+  the other, never neither). Every phase checks cancellation after its awaited
+  turn and leaves the phase where it was, so a resume repeats that phase;
+  `verify` checks cancellation before its Check, right after it, and before any
+  keep-best restore — a cancelled verify never restores files or finishes
+  `done`. An explicit `resume` or manual step clears a stale request.
 - **Judged only when needed**: the judge is skipped when the Check passed, no
   repair ran, the review passed and a deliverable exists (or when `samples` are
   the Check). With no deliverable the judge must affirm that no change was
@@ -193,12 +200,15 @@ prompt names, else `.`), so a run never stalls on its plan.
   `team-reproducer` (read tools, writes only inside the run folder, plus a
   shell to run its script) writes `<run>/repro`; the harness runs it from the
   root of a clean copy of the base commit and requires a **genuine executed
-  non-zero exit**. A timeout, abort, signal, missing interpreter or spawn
-  failure proves nothing, and exit 0 reproduces nothing; the reproducer is
-  told and nudged, and if still unproven the Check runs without it. The
-  reproducer's "did it touch the project" check compares the diff with the
-  diff as it stood before it ran, so a manual `reproduce` step after solver
-  changes is not rejected for those changes.
+  non-zero exit**, recorded as a positive integer. A timeout, abort, signal,
+  missing interpreter or spawn failure proves nothing (`repro-baseline-status`
+  is `none`, and the Check ignores anything that is not a positive integer),
+  and exit 0 reproduces nothing; the reproducer is told and nudged, and if
+  still unproven the Check runs without it. The reproducer's "did it touch the
+  project" check compares the diff with the diff as it stood before it ran, so
+  a manual `reproduce` step after solver changes is not rejected for those
+  changes; any project change it did make through its shell is put back from
+  the pre-reproducer diff before the loop continues.
 - **Baseline and Scope**: the Check first runs on a clean copy of the base
   commit. When it already fails there, only the failing tests the change makes
   fail count against it; pre-existing failures it fixes count for it; the same
@@ -229,17 +239,21 @@ Check, review, judge, best tree, verdict. It is written atomically (temp file +
 rename), and phase transitions that move counters (`repair`, `finalize`) persist
 the counters, the step record and the next phase in one write, so a crash
 replays a turn at worst — it never double-counts a repair or skips a Check and
-review. Files that were already untracked before the run are snapshotted
-(`untracked-base/`) with their content, mode and symlink target, so edits,
-mode-only changes, retargeted symlinks and deletions are reported as changes
-without claiming their original content as new work. A `cancel-request` file
-exists only while a cancellation is pending.
+review. The base snapshot is complete only when `snapshot-complete` exists (it
+is written last, after `base.txt` and `untracked-base.json`); a resume after a
+half-initialized snapshot re-captures it. Files that were already untracked
+before the run are snapshotted (`untracked-base/`) with their content, mode
+and symlink target, so edits, mode-only changes, retargeted symlinks and
+deletions are reported as changes without claiming their original content as
+new work; a broken symlink the run created is removed on reset. A
+`cancel-request` file marks a cancellation not yet consumed by its owning
+process.
 
 Each role session is a child of the session that called the tool, visible in
 the session tree; roles get their own agent ids (`team-solver`, …) and colors.
 Cancelled or stalled runs show that state in `team_status`, which marks a
 `running` run with no live execution as `stalled` and offers `resume`; resume
-initializes a missing base snapshot if the crash happened before it was taken.
+initializes the base snapshot if it is missing or incomplete.
 The report's `Role sessions` count is the number of role sessions spawned, and
 cost/tokens are summed across every nudged turn (including turns before a send
 error).

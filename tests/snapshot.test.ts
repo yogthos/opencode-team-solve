@@ -236,6 +236,18 @@ describe("captureBase + computeChanges", () => {
   });
 });
 
+  it("writes snapshot-complete last and removes a broken symlink it created", () => {
+    const cwd = tmpRepo();
+    const runDir = join(cwd, RUNS, "r1");
+    mkdirSync(runDir, { recursive: true });
+    captureBase(cwd, runDir, RUNS);
+    expect(existsSync(join(runDir, "snapshot-complete"))).toBe(true);
+    symlinkSync("missing-target", join(cwd, "broken-link"));
+    expect(computeChanges(cwd, runDir, RUNS).changed.map((c) => c.path)).toContain("broken-link");
+    resetToBase(cwd, runDir, RUNS);
+    expect(() => lstatSync(join(cwd, "broken-link"))).toThrow();
+  });
+
 describe("savePatch / resetToBase / restorePatch", () => {
   it("saves the change as a patch, resets the tree, and puts it back", () => {
     const cwd = tmpRepo();

@@ -3,7 +3,8 @@
 // per-call overrides team_solve accepts.
 
 import { existsSync, readdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
+import { canonicalPath } from "./ledger.js";
 
 export interface TeamSolveOptions {
   /** Where run folders live, relative to the project root. Self-gitignored. */
@@ -40,6 +41,10 @@ const RUNS_ROOT_ENTRIES = new Set([".gitignore", ".lock", "untracked-base"]);
 function looksLikeRunsRoot(cwd: string, rel: string): boolean {
   const abs = resolve(cwd, rel);
   if (abs === resolve(cwd)) return false;
+  // physical containment: the runs root (through any symlink) must stay in the project
+  const projectReal = canonicalPath(cwd);
+  const rootReal = canonicalPath(abs);
+  if (rootReal === projectReal || !rootReal.startsWith(`${projectReal}${sep}`)) return false;
   if (!existsSync(abs)) return true;
   try {
     for (const entry of readdirSync(abs)) {

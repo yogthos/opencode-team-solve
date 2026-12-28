@@ -9,7 +9,7 @@
 // stops the loop, the best tree that passed the Check is kept, a verdict needs
 // affirmative evidence, and a failed final Check is never reported as done.
 
-import { accessSync, constants, copyFileSync, existsSync, writeFileSync } from "node:fs";
+import { accessSync, constants, copyFileSync, existsSync, realpathSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
   hasSampleTests,
@@ -53,7 +53,9 @@ import {
   ensureHead,
   removeCleanTree,
   restorePatch,
+  restoreWorkFromDiff,
   savePatch,
+  snapshotReady,
   trackedAtBase,
 } from "./snapshot.js";
 import { parseCheck, parseTask, renderPromptBody, renderTask, settleTask, validateTask } from "./task.js";
@@ -89,17 +91,31 @@ interface RunCtx {
   active?: ActiveRun;
 }
 
-// One entry per run currently executing in this process. team_cancel aborts its
+// One entry per execution currently running in this process, keyed by the
+// canonical project root plus the run id: identical run ids under two project
+// roots never share or remove each other's ownership. team_cancel aborts the
 // controller, which stops the driver at the next boundary and kills any Check
 // process through the combined signal.
 const activeRuns = new Map<string, ActiveRun>();
 
-export function activeSessionIds(runId: string): string[] {
-  return [...(activeRuns.get(runId)?.sessions ?? [])];
+function projectRoot(cwd: string): string {
+  try {
+    return realpathSync(cwd);
+  } catch {
+    return resolve(cwd);
+  }
 }
 
-export function isActiveRun(runId: string): boolean {
-  return activeRuns.has(runId);
+function runKey(cwd: string, runId: string): string {
+  return `${projectRoot(cwd)}\u0000${runId}`;
+}
+
+export function activeSessionIds(cwd: string, runId: string): string[] {
+  return [...(activeRuns.get(runKey(cwd, runId))?.sessions ?? [])];
+}
+
+export function isActiveRun(cwd: string, runId: string): boolean {
+  return activeRuns.has(runKey(cwd, runId));
 }
 
 function errMsg(e: unknown): string {
@@ -164,13 +180,24 @@ function setPhase(ctx: RunCtx, phase: Phase): void {
 }
 
 function markCancelled(ctx: RunCtx, note = "cancelled before verify"): void {
+  // Commit the terminal state first, then clear the request: a crash between
+  // the two leaves either a handled request or a cancelled run, never neither.
+  if (ctx.state.status !== "cancelled") {
+    ctx.state.status = "cancelled";
+    ctx.state.verdict = "FAIL";
+    ctx.run.ledger.record(ctx.state, { step: "cancel", status: "cancelled", note });
+  }
   try {
     ctx.run.ledger.remove("cancel-request");
   } catch {}
-  if (ctx.state.status === "cancelled") return;
-  ctx.state.status = "cancelled";
-  ctx.state.verdict = "FAIL";
-  ctx.run.ledger.record(ctx.state, { step: "cancel", status: "cancelled", note });
+}
+
+// Check cancellation after an awaited step: on cancel, commit the cancelled
+// state and leave the phase where it was, so a resume repeats that phase.
+function stopIfCancelled(ctx: RunCtx, note?: string): boolean {
+  if (!isCancelled(ctx)) return false;
+  markCancelled(ctx, note);
+  return true;
 }
 
 function ensureHeadNote(ctx: RunCtx): void {
@@ -184,7 +211,7 @@ function statusOf(raw: string | undefined): CheckStatus {
 }
 
 function safeChanged(ctx: RunCtx): string[] {
-  if (!ctx.run.ledger.exists("start")) return [];
+  if (!snapshotReady(ctx.runDir)) return [];
   try {
     return computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).changed.map((c) => c.path);
   } catch {
@@ -564,6 +591,24 @@ async function stepReproduce(ctx: RunCtx): Promise<boolean> {
     return problems;
   };
   const r = await runAgent(ctx, "reproducer", "reproduce", undefined, reproduceUserMessage(ctx.runRel), target);
+  // The reproducer has a shell but no project edit rights: anything it wrote
+  // into the project (or any other change since the baseline) is put back.
+  const afterDiff = computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).diff;
+  if (afterDiff !== initialDiff) {
+    let restored = false;
+    try {
+      restored = restoreWorkFromDiff(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel, initialDiff);
+    } catch {
+      restored = false;
+    }
+    ctx.run.ledger.record(ctx.state, {
+      step: "reproduce-cleanup",
+      status: restored ? "ok" : "failed",
+      note: restored
+        ? "the reproducer changed the project; those changes were put back"
+        : "the reproducer changed the project and the changes could not be put back",
+    });
+  }
   ctx.run.ledger.record(ctx.state, {
     step: "reproduce-proof",
     status: proof.proven ? "ok" : "skipped",
@@ -699,14 +744,29 @@ function shouldRunJudge(
   return true;
 }
 
-async function stepVerify(ctx: RunCtx, round: number): Promise<{ verdict: "PASS" | "FAIL"; check: CheckRun; keptBest: boolean }> {
+async function stepVerify(
+  ctx: RunCtx,
+  round: number
+): Promise<{ verdict: "PASS" | "FAIL"; check: CheckRun; keptBest: boolean; cancelled: boolean }> {
+  const cancelledCheck = (final: CheckRun): { verdict: "PASS" | "FAIL"; check: CheckRun; keptBest: boolean; cancelled: boolean } => {
+    ctx.state.phase = "verify"; // resume re-runs verify, never trusts a cancelled Check
+    markCancelled(ctx, "cancelled during verify");
+    ctx.state.keptBest = false;
+    ctx.run.ledger.saveState(ctx.state);
+    return { verdict: "FAIL", check: final, keptBest: false, cancelled: true };
+  };
+  if (isCancelled(ctx)) {
+    return cancelledCheck({ kind: "judge", status: 3, log: "", parts: [], cancelled: true });
+  }
   await say(ctx, "team-solve: verify");
   let final = await runCheckStep(ctx, round, "verify");
+  // Never restore, judge or finalise off a cancelled Check.
+  if (final.cancelled || isCancelled(ctx)) return cancelledCheck(final);
   let review: Verdict = ctx.state.review ?? "none";
   let judge: Verdict = ctx.state.judge ?? "none";
   let keptBest = false;
   const best = ctx.state.best;
-  if (final.status === 1 && best && best.round !== round) {
+  if (final.status === 1 && best && best.round !== round && !isCancelled(ctx)) {
     if (restorePatch(ctx.env.cwd, ctx.runDir, "best", ctx.env.runsDirRel)) {
       keptBest = true;
       ctx.run.ledger.record(ctx.state, {
@@ -714,9 +774,12 @@ async function stepVerify(ctx: RunCtx, round: number): Promise<{ verdict: "PASS"
         status: "ok",
         note: `the final tree failed the Check; put back the round ${best.round} work that passed it (best.patch)`,
       });
+      if (isCancelled(ctx)) return cancelledCheck(final);
       final = await runCheckStep(ctx, best.round, "recheck");
+      if (final.cancelled || isCancelled(ctx)) return cancelledCheck(final);
       review = best.review ?? "none";
-      if (judge !== "none") judge = await stepJudge(ctx);
+      if (judge !== "none" && !isCancelled(ctx)) judge = await stepJudge(ctx);
+      if (isCancelled(ctx)) return cancelledCheck(final);
     }
   }
   const deliverable = computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).changed.length > 0;
@@ -731,7 +794,7 @@ async function stepVerify(ctx: RunCtx, round: number): Promise<{ verdict: "PASS"
   ctx.run.ledger.saveState(ctx.state);
   ctx.run.ledger.write("verdict-line.txt", `verdict: ${verdict}\n`);
   ctx.run.ledger.record(ctx.state, { step: "verify", status: verdict === "PASS" ? "ok" : "failed", note: `verdict: ${verdict}` });
-  return { verdict, check: final, keptBest };
+  return { verdict, check: final, keptBest, cancelled: false };
 }
 
 // ---- phase handlers --------------------------------------------------------
@@ -747,6 +810,7 @@ function afterBaselinePhase(ctx: RunCtx): void {
 
 async function phasePlan(ctx: RunCtx): Promise<void> {
   await stepPlan(ctx);
+  if (stopIfCancelled(ctx)) return;
   stepSettle(ctx);
   setPhase(ctx, "baseline");
 }
@@ -762,6 +826,10 @@ async function phaseBaseline(ctx: RunCtx): Promise<void> {
     signal: signalFor(ctx),
     keepTree: wantsRepro,
   });
+  if (stopIfCancelled(ctx)) {
+    removeCleanTree(ctx.env.cwd, ctx.runDir);
+    return;
+  }
   if (!r) {
     ctx.run.ledger.record(ctx.state, { step: "baseline", status: "skipped", note: "not in git: no clean copy to run the Check on" });
   } else {
@@ -786,12 +854,14 @@ async function phaseBaseline(ctx: RunCtx): Promise<void> {
 async function phaseReproduce(ctx: RunCtx): Promise<void> {
   await stepReproduce(ctx);
   removeCleanTree(ctx.env.cwd, ctx.runDir);
+  if (stopIfCancelled(ctx)) return;
   afterBaselinePhase(ctx);
 }
 
 async function phaseIdeate(ctx: RunCtx): Promise<void> {
   stepContext(ctx);
   await stepIdeate(ctx);
+  if (stopIfCancelled(ctx)) return;
   ctx.state.round = 1;
   setPhase(ctx, "solve");
 }
@@ -803,6 +873,7 @@ async function phaseSolve(ctx: RunCtx): Promise<void> {
   const feedback = ctx.state.feedback;
   if (feedback) ctx.state.feedback = undefined;
   await stepSolve(ctx, { direct, afterFailedDirect, round, feedback });
+  if (stopIfCancelled(ctx)) return;
   setPhase(ctx, "test");
 }
 
@@ -818,6 +889,7 @@ function nextPhaseAfterTest(ctx: RunCtx, round: number, check: CheckRun): void {
 async function phaseTest(ctx: RunCtx): Promise<void> {
   const round = ctx.state.round ?? 1;
   const check = await stepTest(ctx, round);
+  if (stopIfCancelled(ctx)) return;
   nextPhaseAfterTest(ctx, round, check);
 }
 
@@ -843,6 +915,7 @@ async function phaseReview(ctx: RunCtx): Promise<void> {
   const round = ctx.state.round ?? 1;
   const check = ctx.state.check;
   const review = await stepReview(ctx, round);
+  if (stopIfCancelled(ctx)) return;
   // Keep the last tree that passed the Check (the published fix for a correct
   // solution overwritten by a later round).
   if (check && check.status === 0) saveBest(ctx, round);
@@ -860,6 +933,7 @@ async function phaseRepair(ctx: RunCtx): Promise<void> {
   }
   await stepRepair(ctx, repairIndex, feedback);
   ensureHeadNote(ctx);
+  if (stopIfCancelled(ctx)) return;
   const after = computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).diff;
   // The counters, the step record and the next phase are persisted in one
   // atomic state write: a crash replays the repair turn at worst, it never
@@ -889,6 +963,7 @@ async function phaseFinalize(ctx: RunCtx): Promise<void> {
   }
   await stepFinalize(ctx, ctx.state.round ?? 1);
   ensureHeadNote(ctx);
+  if (stopIfCancelled(ctx)) return;
   // `finalized` and the round are persisted together with phase "test" in one
   // write: a crash replays the finalize turn at worst; it cannot skip the
   // Check and review that follow.
@@ -902,11 +977,13 @@ async function phaseJudge(ctx: RunCtx): Promise<void> {
   const repaired = (ctx.state.repairs ?? 0) > 0 || Boolean(ctx.state.finalized);
   const deliverable = computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel).changed.length > 0;
   if (shouldRunJudge(ctx, check, repaired, deliverable)) await stepJudge(ctx);
+  if (stopIfCancelled(ctx)) return;
   setPhase(ctx, "verify");
 }
 
 async function phaseVerify(ctx: RunCtx): Promise<void> {
-  await stepVerify(ctx, ctx.state.round ?? 1);
+  const r = await stepVerify(ctx, ctx.state.round ?? 1);
+  if (r.cancelled || isCancelled(ctx)) return; // cancelled, not done: never mark the phase done
   setPhase(ctx, "done");
 }
 
@@ -957,9 +1034,10 @@ type ExecOutcome = "ok" | "cancelled" | "failed";
 // cannot change the tree between the last step and the reported file list.
 async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome: ExecOutcome; value?: T }> {
   const root = resolve(ctx.env.cwd, ctx.env.runsDirRel);
+  const key = runKey(ctx.env.cwd, ctx.run.id);
   const active: ActiveRun = { controller: new AbortController(), sessions: new Set() };
   ctx.active = active;
-  activeRuns.set(ctx.run.id, active);
+  activeRuns.set(key, active);
   const onEnvAbort = (): void => active.controller.abort();
   if (ctx.env.signal) {
     if (ctx.env.signal.aborted) active.controller.abort();
@@ -975,7 +1053,7 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
   if (typeof (cancelWatch as { unref?: () => void }).unref === "function") (cancelWatch as unknown as { unref: () => void }).unref();
   const cleanupActive = (): void => {
     clearInterval(cancelWatch);
-    activeRuns.delete(ctx.run.id);
+    if (activeRuns.get(key) === active) activeRuns.delete(key);
     if (ctx.env.signal) ctx.env.signal.removeEventListener("abort", onEnvAbort);
     ctx.active = undefined;
   };
@@ -1013,11 +1091,12 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
     markCancelled(ctx, "cancelled while waiting for the working tree");
     return { outcome: "cancelled" };
   }
-  if (ctx.state.status !== "done") {
-    ctx.state.status = "running";
-    ctx.state.error = undefined;
-    ctx.run.ledger.saveState(ctx.state);
-  }
+  // Whatever the persisted status said (a manual step on a finished run, a
+  // resumed stalled run), the run is executing now: a remote cancel must see
+  // a nonterminal status.
+  ctx.state.status = "running";
+  ctx.state.error = undefined;
+  ctx.run.ledger.saveState(ctx.state);
   let outcome: ExecOutcome = "ok";
   let value: T | undefined;
   try {
@@ -1201,7 +1280,7 @@ export function reconcileStale(cwd: string, runsDirRel: string): void {
   const root = resolve(cwd, runsDirRel);
   const holder = lockHolder(root);
   for (const id of listRuns(cwd, runsDirRel)) {
-    if (activeRuns.has(id)) continue;
+    if (activeRuns.has(runKey(cwd, id))) continue;
     try {
       const run = openRun(cwd, runsDirRel, id);
       if (run.state.status !== "running") continue;
@@ -1220,7 +1299,7 @@ export async function resumeRun(env: TeamEnv, runId: string): Promise<{ ok: bool
   if (!isValidRunId(runId)) throw new Error(`invalid run id: ${runId}`);
   reconcileStale(env.cwd, env.runsDirRel);
   const run = openRun(env.cwd, env.runsDirRel, runId);
-  if (activeRuns.has(runId)) {
+  if (activeRuns.has(runKey(env.cwd, runId))) {
     return { ok: false, report: `Run ${runId} is already active in this process.` };
   }
   if (run.state.phase === "done") {
@@ -1235,7 +1314,7 @@ export async function resumeRun(env: TeamEnv, runId: string): Promise<{ ok: bool
     run.ledger.saveState(run.state);
   }
   const owned = await runOwned(ctx, async () => {
-    if (!ctx.run.ledger.exists("start")) captureBase(env.cwd, ctx.runDir, env.runsDirRel);
+    if (!snapshotReady(ctx.runDir)) captureBase(env.cwd, ctx.runDir, env.runsDirRel);
     ctx.run.ledger.record(ctx.state, {
       step: "resume",
       status: "ok",
@@ -1255,7 +1334,7 @@ export async function runStep(
   if (!STEP_NAMES.includes(input.step)) throw new Error(`unknown step: ${String(input.step)}`);
   if (input.step === "resume") return resumeRun(env, input.run);
   const run = openRun(env.cwd, env.runsDirRel, input.run);
-  if (activeRuns.has(run.id)) throw new Error(`run ${run.id} is already active in this process`);
+  if (activeRuns.has(runKey(env.cwd, run.id))) throw new Error(`run ${run.id} is already active in this process`);
   const ctx = makeCtx(env, { ...env.options, ...run.state.options }, run);
   const feedback = input.feedback?.trim() || undefined;
   let ok = false;
@@ -1278,6 +1357,11 @@ export async function runStep(
     switch (input.step) {
       case "plan": {
         const planned = await stepPlan(ctx);
+        if (stopIfCancelled(ctx)) {
+          note = "cancelled after the planner turn";
+          ok = false;
+          break;
+        }
         stepSettle(ctx);
         if (run.state.overrides) ctx.run.ledger.saveState(ctx.state);
         const taskMd = ctx.run.ledger.read("task.md") ?? "";
@@ -1312,6 +1396,11 @@ export async function runStep(
         if (!clean && base) clean = createCleanTree(ctx.env.cwd, ctx.runDir, base);
         const reproduced = await stepReproduce(ctx);
         removeCleanTree(ctx.env.cwd, ctx.runDir);
+        if (stopIfCancelled(ctx)) {
+          note = "cancelled after the reproducer turn";
+          ok = false;
+          break;
+        }
         ok = reproduced;
         note = reproduced ? "the reproduction was written and proven on the clean tree" : "no proven reproduction was produced";
         break;
@@ -1319,6 +1408,11 @@ export async function runStep(
       case "ideate": {
         stepContext(ctx);
         const r = await stepIdeate(ctx);
+        if (stopIfCancelled(ctx)) {
+          note = "cancelled after the ideation turns";
+          ok = false;
+          break;
+        }
         ctx.state.round = Math.max(1, round);
         ok = r.a || r.b;
         note = `ideator A: ${r.a ? "ok" : "failed"}; ideator B: ${r.b ? "ok" : "failed"} (proposal-a.md, proposal-b.md)`;
@@ -1344,6 +1438,11 @@ export async function runStep(
       case "review": {
         const r = Math.max(1, round);
         const v = await stepReview(ctx, r, feedback);
+        if (stopIfCancelled(ctx)) {
+          note = "cancelled during the review turn";
+          ok = false;
+          break;
+        }
         note = `reviewer verdict: ${v}`;
         const check = ctx.state.check;
         if (v !== "FAIL" && check?.status === 0) saveBest(ctx, r);
@@ -1393,6 +1492,11 @@ export async function runStep(
       }
       case "judge": {
         const v = await stepJudge(ctx);
+        if (stopIfCancelled(ctx)) {
+          note = "cancelled during the judge turn";
+          ok = false;
+          break;
+        }
         note = `judge verdict: ${v}`;
         ok = v === "PASS";
         setPhase(ctx, "verify");
@@ -1400,6 +1504,11 @@ export async function runStep(
       }
       case "verify": {
         const r = await stepVerify(ctx, Math.max(1, round));
+        if (r.cancelled || isCancelled(ctx)) {
+          note = "cancelled during verify: no verdict, no restore";
+          ok = false;
+          break;
+        }
         note = `verdict: ${r.verdict}${r.keptBest ? " (best passing tree put back)" : ""}`;
         ok = r.verdict === "PASS";
         setPhase(ctx, "done");
@@ -1409,18 +1518,17 @@ export async function runStep(
         throw new Error(`unknown step: ${String((input as { step?: unknown }).step)}`);
     }
     // A manual step that did not reach the verdict leaves the run resumable,
-    // not done: its old verdict no longer applies.
-    if (ctx.state.phase === "done") {
-      if (ctx.state.status !== "failed" && ctx.state.status !== "cancelled") {
-        ctx.state.status = "done";
-        ctx.run.ledger.saveState(ctx.state);
-      }
+    // not done: its old verdict no longer applies. A cancelled or failed
+    // execution keeps its terminal status and verdict.
+    if (ctx.state.status === "cancelled" || ctx.state.status === "failed") {
+      // keep terminal state as persisted by markCancelled / the error path
+    } else if (ctx.state.phase === "done") {
+      ctx.state.status = "done";
+      ctx.run.ledger.saveState(ctx.state);
     } else {
       ctx.state.verdict = undefined;
-      if (ctx.state.status !== "failed" && ctx.state.status !== "cancelled") {
-        ctx.state.status = "stalled";
-        ctx.run.ledger.saveState(ctx.state);
-      }
+      ctx.state.status = "stalled";
+      ctx.run.ledger.saveState(ctx.state);
     }
     const files = safeChanged(ctx);
     return { ok, note, report: `${note}\n${buildReport(ctx, files, ctx.state.status === "cancelled")}` };
@@ -1486,10 +1594,10 @@ export async function cancelRun(env: TeamEnv, runId?: string): Promise<string> {
     try {
       run = openRun(env.cwd, env.runsDirRel, id);
     } catch {}
-    const a = activeRuns.get(id);
+    const a = activeRuns.get(runKey(env.cwd, id));
     if (a) {
-      // Active in this process: whatever its persisted status says (a manual
-      // step on a finished run persists "done" until it ends), abort it now.
+      // Active in this process (even a manual step whose persisted status has
+      // not flipped to running yet): write the durable request, abort, interrupt.
       if (run) {
         try {
           run.ledger.write("cancel-request", `${new Date().toISOString()} local\n`);
@@ -1507,25 +1615,25 @@ export async function cancelRun(env: TeamEnv, runId?: string): Promise<string> {
       continue;
     }
     if (!run) continue;
-    if (run.state.status === "done") continue;
-    if (holder?.run === id) {
-      // Held by another live process: persist the request; its watcher sees it.
-      try {
-        run.ledger.write("cancel-request", `${new Date().toISOString()} remote\n`);
-        requested++;
-      } catch {}
-      continue;
-    }
-    if (run.state.status === "running" || run.state.status === "stalled") {
-      run.state.status = "cancelled";
-      run.state.verdict = "FAIL";
-      run.ledger.record(run.state, {
-        step: "cancel",
-        status: "cancelled",
-        note: "cancelled from chat (no active execution)",
-      });
-      marked++;
-    }
+    if (run.state.status === "done" || run.state.status === "cancelled") continue;
+    // Every nonterminal target gets a durable request, whether it holds the
+    // lock, waits behind another run, or is stalled: the process that owns it
+    // (if any) watches this file and aborts.
+    try {
+      run.ledger.write("cancel-request", `${new Date().toISOString()} ${holder?.run === id ? "remote" : "detached"}\n`);
+      requested++;
+    } catch {}
+    if (holder?.run === id) continue; // a live process owns it; its watcher handles it
+    // No live lock holder for this run: mark it cancelled now too; the request
+    // stays until a resume/manual step consumes it.
+    run.state.status = "cancelled";
+    run.state.verdict = "FAIL";
+    run.ledger.record(run.state, {
+      step: "cancel",
+      status: "cancelled",
+      note: "cancelled from chat (request written; no live lock holder)",
+    });
+    marked++;
   }
   const parts: string[] = [];
   if (aborted > 0) parts.push(`aborted ${aborted} active run(s)`);

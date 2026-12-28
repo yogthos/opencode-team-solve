@@ -422,8 +422,10 @@ export async function runCheck(opts: RunCheckOpts): Promise<CheckRun> {
   let reproProven = false;
   try {
     accessSync(repro, constants.X_OK);
+    // Only a positive integer exit code is a proof; "none" (timeout, spawn
+    // failure, abort) and "0" are not.
     const base = readTrim(join(runDir, "repro-baseline-status.txt"));
-    reproProven = base !== "" && base !== "0";
+    reproProven = /^[1-9][0-9]*$/.test(base);
   } catch {}
   if (spec.wantsRepro && reproProven && !cancelled) {
     log += `\nreproduction: ${repro} (it fails on the tree as the run found it)\n`;

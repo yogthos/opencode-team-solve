@@ -316,6 +316,41 @@ describe("proveReproduction", () => {
   });
 });
 
+describe("reproduction proof is consumed only when valid", () => {
+  it("does not run a reproduction marked none (timeout/spawn failure) even if it exits 0", async () => {
+    const { runDir, run } = setup("`test -f a.txt` and the reproduce script");
+    const repro = join(runDir, "repro");
+    writeFileSync(repro, "#!/usr/bin/env bash\nexit 0\n");
+    chmodSync(repro, 0o755);
+    writeFileSync(join(runDir, "repro-baseline-status.txt"), "none\n");
+    const r = await run();
+    expect(r.kind).toBe("command");
+    expect(r.status).toBe(0);
+    expect(r.parts.some(([k]) => k === "repro")).toBe(false);
+    expect(r.log).toContain("no reproduction");
+  });
+
+  it("proveReproduction then runCheck: a genuine failing repro is used and passes once fixed", async () => {
+    const { cwd, runDir, run } = setup("`test -f a.txt` and the reproduce script");
+    const repro = join(runDir, "repro");
+    writeFileSync(repro, "#!/usr/bin/env bash\n[ -f fixed.txt ]\n");
+    chmodSync(repro, 0o755);
+    const proof = await proveReproduction({ runDir, cleanTree: cwd, timeoutMs: 5000 });
+    expect(proof.proven).toBe(true);
+    expect(proof.status).toBe(1);
+    const failing = await run();
+    expect(failing.kind).toBe("command+repro");
+    expect(failing.status).toBe(1);
+    expect(failing.parts).toContainEqual(["repro", 1]);
+    writeFileSync(join(cwd, "fixed.txt"), "now fixed\n");
+    const fixed = await run();
+    expect(fixed.kind).toBe("command+repro");
+    expect(fixed.status).toBe(0);
+    expect(fixed.parts).toContainEqual(["repro", 0]);
+    expect(fixed.log).toContain("reproduction: passes (exit 0)");
+  });
+});
+
 describe("runCheck — timeouts are terminal", () => {
   it("a timed-out Check that also failed at baseline stays a failure, never a judge decision", async () => {
     const { runDir, run } = setup("`sleep 5`");

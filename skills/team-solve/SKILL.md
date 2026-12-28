@@ -38,10 +38,13 @@ phase before each action, and `team_run step resume` continues a stalled run.
   the judge says no change was needed. `none` (narration, failure, token cutoff)
   is never PASS.
 - **One run mutates a working tree at a time** (worktree lock; a live owner is
-  never displaced): a second run waits for the tree and reloads state after
-  acquiring it. `team_cancel` aborts a local run at once and writes a
-  `cancel-request` file for a run held by another OpenCode process (its watcher
-  aborts it); cancelled runs stay cancelled, `resume` continues a stalled one.
+  never displaced; the runs root must be physically inside the project): a
+  second run waits for the tree and reloads state after acquiring it.
+  `team_cancel` aborts a local run at once and writes a `cancel-request` file
+  for every nonterminal run owned elsewhere (its watcher aborts it, whether it
+  holds the lock, waits behind another run, or is running a manual step);
+  cancelled runs stay cancelled, `resume` continues a stalled one from its
+  recorded phase. A cancelled verify never restores files or marks done.
 - **A timeout fails the Check** (never a judge decision), and a reproduction is
   proven only by a genuine executed non-zero exit (not a timeout, abort, signal
   or spawn failure). A token-cutoff (`finish: length`) turn is never accepted

@@ -112,11 +112,21 @@ export function readUntrackedBase(runDir: string): Record<string, UntrackedBaseI
   }
 }
 
+// The snapshot is complete when `snapshot-complete` exists; it is written
+// last, so a crash mid-initialization never leaves a partial snapshot that
+// resume would trust. `start` is the run's begin marker and is never moved.
+export function snapshotReady(runDir: string): boolean {
+  return existsSync(join(runDir, "snapshot-complete"));
+}
+
 export function captureBase(cwd: string, runDir: string, excludeRel: string): BaseInfo {
-  writeFileSync(join(runDir, "start"), String(Date.now()));
+  const startPath = join(runDir, "start");
+  if (!existsSync(startPath)) writeFileSync(startPath, String(Date.now()));
   mkdirSync(join(runDir, "untracked-base"), { recursive: true });
+  rmSync(join(runDir, "snapshot-complete"), { force: true });
   if (!isGitRepo(cwd)) {
     writeFileSync(join(runDir, "untracked-base.json"), JSON.stringify({ files: {} }));
+    writeFileSync(join(runDir, "snapshot-complete"), `${Date.now()}\n`);
     return { isGit: false, untrackedBefore: [] };
   }
   const stashed = git(cwd, ["stash", "create"]).stdout.trim();
@@ -157,6 +167,7 @@ export function captureBase(cwd: string, runDir: string, excludeRel: string): Ba
     }
   }
   writeFileSync(join(runDir, "untracked-base.json"), JSON.stringify({ files }, null, 2));
+  writeFileSync(join(runDir, "snapshot-complete"), `${Date.now()}\n`);
   return { isGit: true, base: base || undefined, head: head || undefined, untrackedBefore: before };
 }
 
@@ -428,9 +439,9 @@ export function resetToBase(cwd: string, runDir: string, excludeRel: string): bo
     else rmSync(join(cwd, f), { force: true });
   }
   for (const f of newFiles(cwd, runDir, excludeRel)) {
-    try {
-      if (statSync(join(cwd, f)).isFile()) rmSync(join(cwd, f), { force: true });
-    } catch {}
+    const abs = join(cwd, f);
+    // lstat-based existence: a broken symlink is still created work and must go
+    if (lexists(abs)) rmSync(abs, { force: true });
   }
   const pre = readUntrackedBase(runDir);
   for (const rel of Object.keys(pre)) {
@@ -450,24 +461,30 @@ export function resetToBase(cwd: string, runDir: string, excludeRel: string): bo
   return true;
 }
 
+// Put the tree at a diff (relative to the base). The current tree is saved to
+// memory first: if the diff does not apply, the tree is rolled back to exactly
+// what it was and the call throws if even that fails.
+export function restoreWorkFromDiff(cwd: string, runDir: string, excludeRel: string, patch: string): boolean {
+  if (!isGitRepo(cwd) || !baseOf(runDir)) return false;
+  const current = computeChanges(cwd, runDir, excludeRel).diff;
+  if (!resetToBase(cwd, runDir, excludeRel)) return false;
+  if (!patch.trim()) return true;
+  if (git(cwd, ["apply", "--binary", "-"], { input: patch }).ok) return true;
+  const reset = resetToBase(cwd, runDir, excludeRel);
+  const rolledBack = reset && (!current.trim() || git(cwd, ["apply", "--binary", "-"], { input: current }).ok);
+  if (!rolledBack) {
+    throw new Error("could not restore the tree to the requested change, and the rollback of the current tree did not apply");
+  }
+  return false;
+}
+
 // Put the tree at the saved patch. The current tree is saved to memory first:
 // if the patch does not apply, the tree is rolled back to exactly what it was.
 export function restorePatch(cwd: string, runDir: string, name: string, excludeRel: string): boolean {
   const patchPath = join(runDir, `${name}.patch`);
   if (!existsSync(patchPath)) return false;
-  if (!isGitRepo(cwd) || !baseOf(runDir)) return false;
-  const current = computeChanges(cwd, runDir, excludeRel).diff;
   const patch = readFileSync(patchPath, "utf8");
-  if (!resetToBase(cwd, runDir, excludeRel)) return false;
-  if (!patch.trim()) return true;
-  if (git(cwd, ["apply", "--binary", "-"], { input: patch }).ok) return true;
-  // The patch did not apply: put back exactly what was there before this call.
-  const reset = resetToBase(cwd, runDir, excludeRel);
-  const rolledBack = reset && (!current.trim() || git(cwd, ["apply", "--binary", "-"], { input: current }).ok);
-  if (!rolledBack) {
-    throw new Error(`could not restore ${name}.patch, and the rollback of the current tree did not apply`);
-  }
-  return false;
+  return restoreWorkFromDiff(cwd, runDir, excludeRel, patch);
 }
 
 export function cleanTree(cwd: string, runDir: string, base: string): string | null {

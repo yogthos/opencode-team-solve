@@ -4,7 +4,7 @@
 // atomically (temp file + rename) so a crash never leaves half a JSON file.
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { join, resolve, sep } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { randomBytes } from "node:crypto";
 import { captureBase } from "./snapshot.js";
 import { renderTask } from "./task.js";
@@ -121,6 +121,35 @@ export function isValidRunId(id: string): boolean {
   return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(id) && !id.includes("..");
 }
 
+// Resolve a path through whatever part of it already exists: symlinks in any
+// existing ancestor (and the leaf itself) are followed, so containment can be
+// checked before the leaf is created.
+export function canonicalPath(p: string): string {
+  let cur = resolve(p);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(cur), ...tail.reverse());
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return resolve(p);
+      tail.push(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+// The runs root must physically live inside the project: a symlinked runs dir
+// pointing elsewhere is refused before any ledger, lock or request is written.
+export function assertRunsRootInsideProject(cwd: string, runsDirRel: string): string {
+  const projectReal = canonicalPath(cwd);
+  const rootReal = canonicalPath(resolve(cwd, runsDirRel));
+  if (rootReal === projectReal || !rootReal.startsWith(`${projectReal}${sep}`)) {
+    throw new Error(`the runs dir ${runsDirRel} resolves outside the project (${rootReal})`);
+  }
+  return rootReal;
+}
+
 function atomicWrite(path: string, content: string): void {
   const tmp = `${path}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
   writeFileSync(tmp, content);
@@ -218,6 +247,9 @@ export function createRun(opts: {
   const now = opts.now ?? new Date();
   const root = resolve(opts.cwd, opts.runsDirRel);
   mkdirSync(root, { recursive: true });
+  // The runs root must physically live inside the project (a symlinked runs
+  // dir pointing elsewhere is refused before anything is written into it).
+  assertRunsRootInsideProject(opts.cwd, opts.runsDirRel);
   // The run ledger is never part of the change: the runs root ignores itself.
   const ignore = join(root, ".gitignore");
   if (!existsSync(ignore)) writeFileSync(ignore, "*\n");
@@ -278,14 +310,16 @@ export function openRun(cwd: string, runsDirRel: string, id: string): Run {
   const root = resolve(cwd, runsDirRel);
   const dir = resolve(root, id);
   if (!dir.startsWith(`${root}${sep}`)) throw new Error(`invalid run id: ${id}`);
-  // Physical containment: a symlinked run folder pointing outside the runs
-  // root is refused, whatever its lexical path looks like.
+  // Physical containment: the runs root must be inside the project, and a
+  // symlinked run folder pointing outside the runs root is refused, whatever
+  // its lexical path looks like.
   let realRoot: string;
   let real: string;
   try {
-    realRoot = realpathSync(root);
+    realRoot = assertRunsRootInsideProject(cwd, runsDirRel);
     real = realpathSync(dir);
-  } catch {
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith("the runs dir")) throw e;
     throw new Error(`no such run: ${id}`);
   }
   if (real !== realRoot && !real.startsWith(`${realRoot}${sep}`)) throw new Error(`invalid run id: ${id}`);
