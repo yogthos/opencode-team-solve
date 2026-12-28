@@ -109,7 +109,7 @@ export function agentSpecs(opts: { runsDirRel: string; cwd: string }): AgentSpec
       mode: "subagent",
       hidden: true,
       color: r.color,
-      description: `team-solve role: ${r.title} (${r.tools === "none" ? "no tools" : r.tools === "read-only" ? "read-only" : "full tools"})`,
+      description: `team-solve role: ${r.title} (${r.tools === "none" ? "no tools" : r.tools === "read-only" ? "read-only" : r.tools === "run-only" ? "read tools, run-folder writes, shell" : "full tools"})`,
       permissions: rolePermissions(id, opts.runsDirRel, opts.cwd),
     });
   }

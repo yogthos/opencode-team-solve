@@ -71,6 +71,9 @@ describe("roles", () => {
       expect(s.mode).toBe("subagent");
       expect(s.hidden).toBe(true);
     }
+    const repro = specs.find((s) => s.id === "team-reproducer")!;
+    expect(repro.description).toContain("shell");
+    expect(repro.description).not.toContain("full tools");
   });
 
   it("denies every tool to the tool-less roles", () => {

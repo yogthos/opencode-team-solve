@@ -174,7 +174,11 @@ prompt names, else `.`), so a run never stalls on its plan.
   turn and leaves the phase where it was, so a resume repeats that phase;
   `verify` checks cancellation before its Check, right after it, and before any
   keep-best restore — a cancelled verify never restores files or finishes
-  `done`. An explicit `resume` or manual step clears a stale request.
+  `done`. A run persists status `running` *before* it waits for the tree, so a
+  manual step waiting behind another run is nonterminal and cancellable from
+  another process; a cancelled finish is always `cancelled`/`FAIL`, whatever
+  verdict it had committed. An explicit `resume` or manual step clears a stale
+  request.
 - **Judged only when needed**: the judge is skipped when the Check passed, no
   repair ran, the review passed and a deliverable exists (or when `samples` are
   the Check). With no deliverable the judge must affirm that no change was
@@ -208,7 +212,8 @@ prompt names, else `.`), so a run never stalls on its plan.
   project" check compares the diff with the diff as it stood before it ran, so
   a manual `reproduce` step after solver changes is not rejected for those
   changes; any project change it did make through its shell is put back from
-  the pre-reproducer diff before the loop continues.
+  the pre-reproducer diff before the loop continues — and if that restore
+  fails the run stops `failed` right there, before any other role runs.
 - **Baseline and Scope**: the Check first runs on a clean copy of the base
   commit. When it already fails there, only the failing tests the change makes
   fail count against it; pre-existing failures it fixes count for it; the same
@@ -241,7 +246,9 @@ the counters, the step record and the next phase in one write, so a crash
 replays a turn at worst — it never double-counts a repair or skips a Check and
 review. The base snapshot is complete only when `snapshot-complete` exists (it
 is written last, after `base.txt` and `untracked-base.json`); a resume after a
-half-initialized snapshot re-captures it. Files that were already untracked
+half-initialized snapshot re-captures it, while a complete legacy snapshot
+from before the marker existed is migrated (marked ready) and never recaptured
+from the modified tree. Files that were already untracked
 before the run are snapshotted (`untracked-base/`) with their content, mode
 and symlink target, so edits, mode-only changes, retargeted symlinks and
 deletions are reported as changes without claiming their original content as

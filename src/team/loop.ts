@@ -608,6 +608,12 @@ async function stepReproduce(ctx: RunCtx): Promise<boolean> {
         ? "the reproducer changed the project; those changes were put back"
         : "the reproducer changed the project and the changes could not be put back",
     });
+    if (!restored) {
+      // Contaminated state must never reach the next roles: stop the run here.
+      throw new Error(
+        "the reproducer changed the project and those changes could not be put back: stopping before any other role runs"
+      );
+    }
   }
   ctx.run.ledger.record(ctx.state, {
     step: "reproduce-proof",
@@ -852,8 +858,11 @@ async function phaseBaseline(ctx: RunCtx): Promise<void> {
 }
 
 async function phaseReproduce(ctx: RunCtx): Promise<void> {
-  await stepReproduce(ctx);
-  removeCleanTree(ctx.env.cwd, ctx.runDir);
+  try {
+    await stepReproduce(ctx);
+  } finally {
+    removeCleanTree(ctx.env.cwd, ctx.runDir);
+  }
   if (stopIfCancelled(ctx)) return;
   afterBaselinePhase(ctx);
 }
@@ -1038,6 +1047,14 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
   const active: ActiveRun = { controller: new AbortController(), sessions: new Set() };
   ctx.active = active;
   activeRuns.set(key, active);
+  // Mark the run as executing before it waits for the tree: a run waiting on
+  // the lock (even a manual step on a previously finished run) is nonterminal,
+  // so a remote cancel writes its request instead of skipping a "done" run.
+  if (!isCancelled(ctx)) {
+    ctx.state.status = "running";
+    ctx.state.error = undefined;
+    ctx.run.ledger.saveState(ctx.state);
+  }
   const onEnvAbort = (): void => active.controller.abort();
   if (ctx.env.signal) {
     if (ctx.env.signal.aborted) active.controller.abort();
@@ -1091,12 +1108,11 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
     markCancelled(ctx, "cancelled while waiting for the working tree");
     return { outcome: "cancelled" };
   }
-  // Whatever the persisted status said (a manual step on a finished run, a
-  // resumed stalled run), the run is executing now: a remote cancel must see
-  // a nonterminal status.
-  ctx.state.status = "running";
-  ctx.state.error = undefined;
-  ctx.run.ledger.saveState(ctx.state);
+  if (ctx.state.status !== "running" || ctx.state.error !== undefined) {
+    ctx.state.status = "running";
+    ctx.state.error = undefined;
+    ctx.run.ledger.saveState(ctx.state);
+  }
   let outcome: ExecOutcome = "ok";
   let value: T | undefined;
   try {
@@ -1188,22 +1204,29 @@ export function buildReport(ctx: RunCtx, files: string[], cancelled: boolean): s
   return lines.join("\n");
 }
 
+// Terminal status rule: a cancelled run is cancelled and FAIL, whatever
+// verdict it had committed before the cancellation arrived; a failed run keeps
+// failed; otherwise the run is done. Every finished run has a verdict.
+export function terminalStatus(state: RunState, cancelled: boolean): void {
+  if (cancelled) {
+    state.status = "cancelled";
+    state.verdict = "FAIL";
+  } else if (state.status !== "failed" && state.status !== "cancelled") {
+    state.status = "done";
+  }
+  if (state.verdict === undefined) state.verdict = "FAIL";
+}
+
 function finish(ctx: RunCtx, cancelled: boolean): SolveResult {
   const s = ctx.state;
   const changed = safeChanged(ctx);
-  if (cancelled) {
-    s.status = "cancelled";
-    if (s.verdict === undefined) s.verdict = "FAIL";
-  } else if (s.status !== "failed" && s.status !== "cancelled") {
-    s.status = "done";
-  }
-  if (s.verdict === undefined) s.verdict = "FAIL";
+  terminalStatus(s, cancelled);
   ctx.run.ledger.saveState(s);
   return {
     run: s.id,
     runRel: ctx.runRel,
     dir: ctx.runDir,
-    verdict: s.verdict,
+    verdict: s.verdict ?? "FAIL",
     status: s.status,
     rounds: s.check?.round ?? 0,
     check: s.check,
@@ -1394,8 +1417,12 @@ export async function runStep(
         const base = (ctx.run.ledger.read("base.txt") ?? "").trim();
         let clean: string | null = existsSync(treePath) ? treePath : null;
         if (!clean && base) clean = createCleanTree(ctx.env.cwd, ctx.runDir, base);
-        const reproduced = await stepReproduce(ctx);
-        removeCleanTree(ctx.env.cwd, ctx.runDir);
+        let reproduced = false;
+        try {
+          reproduced = await stepReproduce(ctx);
+        } finally {
+          removeCleanTree(ctx.env.cwd, ctx.runDir);
+        }
         if (stopIfCancelled(ctx)) {
           note = "cancelled after the reproducer turn";
           ok = false;

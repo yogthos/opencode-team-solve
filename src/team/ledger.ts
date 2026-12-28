@@ -246,10 +246,11 @@ export function createRun(opts: {
 }): Run {
   const now = opts.now ?? new Date();
   const root = resolve(opts.cwd, opts.runsDirRel);
-  mkdirSync(root, { recursive: true });
-  // The runs root must physically live inside the project (a symlinked runs
-  // dir pointing elsewhere is refused before anything is written into it).
+  // The runs root must physically live inside the project. Validated on the
+  // prospective path (symlinked ancestors resolved) BEFORE anything is
+  // created, so a misconfigured root never creates a directory outside.
   assertRunsRootInsideProject(opts.cwd, opts.runsDirRel);
+  mkdirSync(root, { recursive: true });
   // The run ledger is never part of the change: the runs root ignores itself.
   const ignore = join(root, ".gitignore");
   if (!existsSync(ignore)) writeFileSync(ignore, "*\n");

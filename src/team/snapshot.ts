@@ -115,8 +115,23 @@ export function readUntrackedBase(runDir: string): Record<string, UntrackedBaseI
 // The snapshot is complete when `snapshot-complete` exists; it is written
 // last, so a crash mid-initialization never leaves a partial snapshot that
 // resume would trust. `start` is the run's begin marker and is never moved.
+//
+// Runs from before the completion marker existed (legacy) are migrated: when
+// their complete artifact set is present (base + untracked manifest for a git
+// run, or start + untracked manifest outside git) the marker is written and
+// the snapshot is accepted as it is — never recaptured from the modified tree.
 export function snapshotReady(runDir: string): boolean {
-  return existsSync(join(runDir, "snapshot-complete"));
+  if (existsSync(join(runDir, "snapshot-complete"))) return true;
+  const hasBase = existsSync(join(runDir, "base.txt"));
+  const hasUntrackedJson = existsSync(join(runDir, "untracked-base.json"));
+  const hasLegacyUntracked = existsSync(join(runDir, "untracked-before.txt"));
+  const hasStart = existsSync(join(runDir, "start"));
+  const legacy = hasBase ? hasUntrackedJson || hasLegacyUntracked : hasStart && hasUntrackedJson;
+  if (!legacy) return false;
+  try {
+    writeFileSync(join(runDir, "snapshot-complete"), `${Date.now()}\n`);
+  } catch {}
+  return true;
 }
 
 export function captureBase(cwd: string, runDir: string, excludeRel: string): BaseInfo {
