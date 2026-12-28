@@ -23,22 +23,22 @@ npm install
 npm run build
 ```
 
-Load it in one of two ways:
+Load it by adding the checkout directory to `plugins` in
+`opencode.json(c)` (global or per project):
 
-- **Project-local**: the shim in `.opencode/plugins/team-solve.ts` loads the
-  built plugin automatically for this project.
-- **Global or any project**: add the directory to `plugins` in
-  `opencode.json(c)`:
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["/absolute/path/to/opencode-team-solve"],
+  "default_agent": "architect"
+}
+```
 
-  ```jsonc
-  {
-    "$schema": "https://opencode.ai/config.json",
-    "plugins": ["/absolute/path/to/opencode-team-solve"],
-    "default_agent": "architect"
-  }
-  ```
-
-  (or publish the package and use `opencode plugin opencode-team-solve`).
+(or publish the package and use `opencode plugin opencode-team-solve`).
+Load the plugin one way per location: a project-local shim (for example
+`.opencode/plugins/team-solve.ts` re-exporting the built entry) combined with
+a `plugins` entry for the same package registers the same plugin ID twice and
+the second entry fails with "Duplicate plugin ID".
 
 Then pick the **architect** agent (or set `default_agent` as above) and talk to
 it. Needs OpenCode >= 2.6.7 / `@opencode/plugin` 2.6.7 and Node >= 22.
