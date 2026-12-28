@@ -1037,8 +1037,10 @@ async function drive(ctx: RunCtx): Promise<void> {
 type ExecOutcome = "ok" | "cancelled" | "failed";
 
 // Own a run's execution: register its abort controller (so team_cancel can
-// abort it even while it waits for the tree), acquire the working-tree lock,
-// wire the caller's signal, run fn, and release everything. The result fn
+// abort it even while it waits for the tree), persist the running marker,
+// acquire the working-tree lock, wire the caller's signal, run fn, and release
+// everything. Registration happens inside one try/finally, so any failure —
+// including the very first state write — releases ownership. The result fn
 // computes is returned while the lock is still held, so a concurrent run
 // cannot change the tree between the last step and the reported file list.
 async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome: ExecOutcome; value?: T }> {
@@ -1047,14 +1049,6 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
   const active: ActiveRun = { controller: new AbortController(), sessions: new Set() };
   ctx.active = active;
   activeRuns.set(key, active);
-  // Mark the run as executing before it waits for the tree: a run waiting on
-  // the lock (even a manual step on a previously finished run) is nonterminal,
-  // so a remote cancel writes its request instead of skipping a "done" run.
-  if (!isCancelled(ctx)) {
-    ctx.state.status = "running";
-    ctx.state.error = undefined;
-    ctx.run.ledger.saveState(ctx.state);
-  }
   const onEnvAbort = (): void => active.controller.abort();
   if (ctx.env.signal) {
     if (ctx.env.signal.aborted) active.controller.abort();
@@ -1074,63 +1068,79 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
     if (ctx.env.signal) ctx.env.signal.removeEventListener("abort", onEnvAbort);
     ctx.active = undefined;
   };
-
   let lock: WorktreeLock | undefined;
   try {
-    await say(ctx, "team-solve: waiting for the working tree", `run ${ctx.run.id}`);
-    lock = await acquireWorktreeLock(root, ctx.run.id, {
-      signal: signalFor(ctx),
-      timeoutMs: ctx.env.lockTimeoutMs ?? 0,
-      onWait: (h) => say(ctx, "team-solve: waiting for the working tree", h ? `held by run ${h.run} (pid ${h.pid})` : undefined),
-    });
-  } catch (e) {
-    cleanupActive();
-    if (e instanceof LockCancelledError || active.controller.signal.aborted) {
-      ctx.state.phase = ctx.state.phase ?? "plan";
-      markCancelled(ctx, "cancelled while waiting for the working tree lock");
+    // Mark the run as executing before it waits for the tree: a run waiting on
+    // the lock (even a manual step on a previously finished run) is nonterminal,
+    // so a remote cancel writes its request instead of skipping a "done" run.
+    if (!isCancelled(ctx)) {
+      ctx.state.status = "running";
+      ctx.state.error = undefined;
+      ctx.run.ledger.saveState(ctx.state);
+    }
+    try {
+      await say(ctx, "team-solve: waiting for the working tree", `run ${ctx.run.id}`);
+      lock = await acquireWorktreeLock(root, ctx.run.id, {
+        signal: signalFor(ctx),
+        timeoutMs: ctx.env.lockTimeoutMs ?? 0,
+        onWait: (h) => say(ctx, "team-solve: waiting for the working tree", h ? `held by run ${h.run} (pid ${h.pid})` : undefined),
+      });
+    } catch (e) {
+      if (e instanceof LockCancelledError || active.controller.signal.aborted) {
+        ctx.state.phase = ctx.state.phase ?? "plan";
+        markCancelled(ctx, "cancelled while waiting for the working tree lock");
+        return { outcome: "cancelled" };
+      }
+      const msg = errMsg(e);
+      ctx.state.status = "failed";
+      ctx.state.verdict = "FAIL";
+      ctx.state.error = msg;
+      ctx.run.ledger.record(ctx.state, { step: "lock", status: "failed", note: msg });
+      return { outcome: "failed" };
+    }
+    // Another process may have advanced (or cancelled) the run while this one
+    // waited for the tree: reload, then honour a cancellation that arrived
+    // during the wait instead of overwriting it with "running".
+    reloadState(ctx);
+    if (active.controller.signal.aborted || ctx.env.signal?.aborted || cancelRequested(ctx) || ctx.state.status === "cancelled") {
+      markCancelled(ctx, "cancelled while waiting for the working tree");
       return { outcome: "cancelled" };
     }
-    const msg = errMsg(e);
-    ctx.state.status = "failed";
-    ctx.state.verdict = ctx.state.verdict ?? "FAIL";
-    ctx.state.error = msg;
-    ctx.run.ledger.record(ctx.state, { step: "lock", status: "failed", note: msg });
-    return { outcome: "failed" };
-  }
-
-  // Another process may have advanced (or cancelled) the run while this one
-  // waited for the tree: reload, then honour a cancellation that arrived
-  // during the wait instead of overwriting it with "running".
-  reloadState(ctx);
-  if (active.controller.signal.aborted || ctx.env.signal?.aborted || cancelRequested(ctx) || ctx.state.status === "cancelled") {
-    cleanupActive();
-    lock.release();
-    markCancelled(ctx, "cancelled while waiting for the working tree");
-    return { outcome: "cancelled" };
-  }
-  if (ctx.state.status !== "running" || ctx.state.error !== undefined) {
-    ctx.state.status = "running";
-    ctx.state.error = undefined;
-    ctx.run.ledger.saveState(ctx.state);
-  }
-  let outcome: ExecOutcome = "ok";
-  let value: T | undefined;
-  try {
-    value = await fn();
+    if (ctx.state.status !== "running" || ctx.state.error !== undefined) {
+      ctx.state.status = "running";
+      ctx.state.error = undefined;
+      ctx.run.ledger.saveState(ctx.state);
+    }
+    let outcome: ExecOutcome = "ok";
+    let value: T | undefined;
+    try {
+      value = await fn();
+    } catch (e) {
+      const msg = errMsg(e);
+      ctx.state.status = "failed";
+      ctx.state.verdict = "FAIL";
+      ctx.state.error = msg;
+      ctx.run.ledger.record(ctx.state, { step: "error", status: "failed", note: msg });
+      outcome = "failed";
+      value = undefined;
+    }
+    if (outcome === "ok" && (active.controller.signal.aborted || ctx.env.signal?.aborted)) outcome = "cancelled";
+    return { outcome, value };
   } catch (e) {
+    // A failure before/around the guarded block (e.g. the pre-wait state write):
+    // still release ownership in the finally below and report the run failed.
     const msg = errMsg(e);
-    ctx.state.status = "failed";
-    ctx.state.error = msg;
-    ctx.state.verdict = ctx.state.verdict ?? "FAIL";
-    ctx.run.ledger.record(ctx.state, { step: "error", status: "failed", note: msg });
-    outcome = "failed";
-    value = undefined;
+    try {
+      ctx.state.status = "failed";
+      ctx.state.verdict = "FAIL";
+      ctx.state.error = msg;
+      ctx.run.ledger.record(ctx.state, { step: "error", status: "failed", note: msg });
+    } catch {}
+    return { outcome: "failed" };
   } finally {
     cleanupActive();
-    lock.release();
+    if (lock) lock.release();
   }
-  if (outcome === "ok" && (active.controller.signal.aborted || ctx.env.signal?.aborted)) outcome = "cancelled";
-  return { outcome, value };
 }
 
 // ---- public entry points ---------------------------------------------------
@@ -1214,7 +1224,9 @@ export function terminalStatus(state: RunState, cancelled: boolean): void {
   } else if (state.status !== "failed" && state.status !== "cancelled") {
     state.status = "done";
   }
-  if (state.verdict === undefined) state.verdict = "FAIL";
+  if (state.status === "failed" || state.status === "cancelled" || state.verdict === undefined) {
+    state.verdict = "FAIL";
+  }
 }
 
 function finish(ctx: RunCtx, cancelled: boolean): SolveResult {
@@ -1326,9 +1338,19 @@ export async function resumeRun(env: TeamEnv, runId: string): Promise<{ ok: bool
     return { ok: false, report: `Run ${runId} is already active in this process.` };
   }
   if (run.state.phase === "done") {
-    return { ok: run.state.verdict === "PASS", report: `Run ${runId} is already done.\n${statusReport(env.cwd, env.runsDirRel, runId)}` };
+    // "done" is successful only when the status and verdict agree; a run
+    // whose phase is done but which failed or was cancelled has nothing to
+    // resume and must not report the stale verdict as a success.
+    const consistent = run.state.status === "done" && run.state.verdict === "PASS";
+    const report =
+      run.state.status === "done"
+        ? `Run ${runId} is already done.\n${statusReport(env.cwd, env.runsDirRel, runId)}`
+        : `Run ${runId} is at phase done but ${run.state.status} (verdict ${run.state.verdict ?? "none"}): nothing to resume. Run a manual step (for example verify) to re-check it.\n${statusReport(env.cwd, env.runsDirRel, runId)}`;
+    return { ok: consistent, report };
   }
   const ctx = makeCtx(env, { ...env.options, ...run.state.options }, run);
+  // Starting a new execution retires the old verdict until verify commits a new one.
+  ctx.state.verdict = undefined;
   // Resuming is an explicit new execution: a cancel request from before does
   // not apply, and a cancelled status becomes resumable again.
   run.ledger.remove("cancel-request");
@@ -1360,6 +1382,8 @@ export async function runStep(
   if (activeRuns.has(runKey(env.cwd, run.id))) throw new Error(`run ${run.id} is already active in this process`);
   const ctx = makeCtx(env, { ...env.options, ...run.state.options }, run);
   const feedback = input.feedback?.trim() || undefined;
+  // Manual work retires the old verdict until verify commits a new one.
+  ctx.state.verdict = undefined;
   let ok = false;
   let note = "";
   // An explicit manual step is a new execution: a previous cancel request

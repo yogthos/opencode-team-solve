@@ -101,6 +101,16 @@ function untrackedBasePath(runDir: string, rel: string): string {
   return join(runDir, "untracked-base", rel);
 }
 
+// Paths a legacy (path-only) snapshot recorded as already untracked: they are
+// pre-existing, never new work, even though their original content was not kept.
+export function readLegacyUntrackedBefore(runDir: string): string[] {
+  const p = join(runDir, "untracked-before.txt");
+  if (!existsSync(p)) return [];
+  return readFileSync(p, "utf8")
+    .split(/\r?\n/)
+    .filter((l) => l.length > 0);
+}
+
 export function readUntrackedBase(runDir: string): Record<string, UntrackedBaseInfo> {
   try {
     const raw = JSON.parse(readFileSync(join(runDir, "untracked-base.json"), "utf8")) as {
@@ -129,6 +139,16 @@ export function snapshotReady(runDir: string): boolean {
   const legacy = hasBase ? hasUntrackedJson || hasLegacyUntracked : hasStart && hasUntrackedJson;
   if (!legacy) return false;
   try {
+    // Path-only legacy runs: migrate their exclusions into the manifest shape
+    // (unknown content: no copy, empty hash) so pre-existing files stay
+    // excluded without inventing original content.
+    if (!hasUntrackedJson && hasLegacyUntracked) {
+      const files: Record<string, { kind: "file"; sha256: string; lines: null; binary: false }> = {};
+      for (const rel of readLegacyUntrackedBefore(runDir)) {
+        files[rel] = { kind: "file", sha256: "", lines: null, binary: false };
+      }
+      writeFileSync(join(runDir, "untracked-base.json"), JSON.stringify({ files }, null, 2));
+    }
     writeFileSync(join(runDir, "snapshot-complete"), `${Date.now()}\n`);
   } catch {}
   return true;
@@ -192,7 +212,9 @@ function baseOf(runDir: string): string | undefined {
 }
 
 function newFiles(cwd: string, runDir: string, excludeRel: string): string[] {
-  const before = new Set(Object.keys(readUntrackedBase(runDir)));
+  // Pre-existing untracked paths are excluded whether they were snapshotted
+  // with content (untracked-base.json) or only by path (legacy untracked-before.txt).
+  const before = new Set([...Object.keys(readUntrackedBase(runDir)), ...readLegacyUntrackedBefore(runDir)]);
   const r = git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...excludes(excludeRel)]);
   return r.stdout
     .split(/\r?\n/)

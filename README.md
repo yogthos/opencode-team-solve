@@ -177,7 +177,12 @@ prompt names, else `.`), so a run never stalls on its plan.
   `done`. A run persists status `running` *before* it waits for the tree, so a
   manual step waiting behind another run is nonterminal and cancellable from
   another process; a cancelled finish is always `cancelled`/`FAIL`, whatever
-  verdict it had committed. An explicit `resume` or manual step clears a stale
+  verdict it had committed. Starting a manual step or resume retires the old
+  verdict until verify commits a new one; a failed execution is always `FAIL`,
+  and `resume` treats `phase: done` as success only when status is `done` and
+  the verdict is `PASS` (otherwise there is nothing to resume). Ownership is
+  registered inside one `try/finally`, so even a failure in the first state
+  write releases it. An explicit `resume` or manual step clears a stale
   request.
 - **Judged only when needed**: the judge is skipped when the Check passed, no
   repair ran, the review passed and a deliverable exists (or when `samples` are
@@ -248,7 +253,9 @@ review. The base snapshot is complete only when `snapshot-complete` exists (it
 is written last, after `base.txt` and `untracked-base.json`); a resume after a
 half-initialized snapshot re-captures it, while a complete legacy snapshot
 from before the marker existed is migrated (marked ready) and never recaptured
-from the modified tree. Files that were already untracked
+from the modified tree; a path-only legacy snapshot's `untracked-before.txt`
+paths are migrated into the manifest as unknown-content exclusions, so
+pre-existing untracked files are never reported as new work. Files that were already untracked
 before the run are snapshotted (`untracked-base/`) with their content, mode
 and symlink target, so edits, mode-only changes, retargeted symlinks and
 deletions are reported as changes without claiming their original content as
