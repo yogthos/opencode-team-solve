@@ -185,7 +185,11 @@ prompt names, else `.`), so a run never stalls on its plan.
   final state (even `done`/`PASS`) still wins: the owned outcome check honors
   the abort signal and any durable cancel-request, sets and persists
   `cancelled`/`FAIL`, moves a `done` phase back to `verify`, and rebuilds the
-  returned report from that final state. Ownership is registered inside one
+  returned report from that final state — all inside the owned execution,
+  before the working-tree lock is released, so a waiting run can never change
+  the tree before the final change capture. The phase normalization lives in
+  `terminalStatus` (the common finish path), so a cancellation landing between
+  driver completion and `finish` never leaves a cancelled run at phase `done`. Ownership is registered inside one
   `try/finally`, so even a failure in the first state write releases it. An
   explicit `resume` or manual step clears a stale request.
 - **Judged only when needed**: the judge is skipped when the Check passed, no

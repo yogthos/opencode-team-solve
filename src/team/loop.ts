@@ -1047,7 +1047,11 @@ type ExecOutcome = "ok" | "cancelled" | "failed";
 // including the very first state write — releases ownership. The result fn
 // computes is returned while the lock is still held, so a concurrent run
 // cannot change the tree between the last step and the reported file list.
-async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome: ExecOutcome; value?: T }> {
+async function runOwned<T>(
+  ctx: RunCtx,
+  fn: () => Promise<T>,
+  settle?: (outcome: ExecOutcome, value: T | undefined) => T
+): Promise<{ outcome: ExecOutcome; value?: T }> {
   const root = resolve(ctx.env.cwd, ctx.env.runsDirRel);
   const key = runKey(ctx.env.cwd, ctx.run.id);
   const active: ActiveRun = { controller: new AbortController(), sessions: new Set() };
@@ -1072,6 +1076,14 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
     if (ctx.env.signal) ctx.env.signal.removeEventListener("abort", onEnvAbort);
     ctx.active = undefined;
   };
+  // Late terminal correction and final change capture run HERE, while the
+  // working-tree lock is still held: the settle callback is evaluated before
+  // the finally below releases the lock, so a waiting run cannot change the
+  // tree before the cancelled/failed result is built.
+  const finishWith = (outcome: ExecOutcome, value?: T): { outcome: ExecOutcome; value?: T } => {
+    if (outcome !== "ok" && settle) value = settle(outcome, value);
+    return { outcome, value };
+  };
   let lock: WorktreeLock | undefined;
   try {
     // Mark the run as executing before it waits for the tree: a run waiting on
@@ -1093,14 +1105,14 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
       if (e instanceof LockCancelledError || active.controller.signal.aborted) {
         ctx.state.phase = ctx.state.phase ?? "plan";
         markCancelled(ctx, "cancelled while waiting for the working tree lock");
-        return { outcome: "cancelled" };
+        return finishWith("cancelled", undefined);
       }
       const msg = errMsg(e);
       ctx.state.status = "failed";
       ctx.state.verdict = "FAIL";
       ctx.state.error = msg;
       ctx.run.ledger.record(ctx.state, { step: "lock", status: "failed", note: msg });
-      return { outcome: "failed" };
+      return finishWith("failed", undefined);
     }
     // Another process may have advanced (or cancelled) the run while this one
     // waited for the tree: reload, then honour a cancellation that arrived
@@ -1108,7 +1120,7 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
     reloadState(ctx);
     if (active.controller.signal.aborted || ctx.env.signal?.aborted || cancelRequested(ctx) || ctx.state.status === "cancelled") {
       markCancelled(ctx, "cancelled while waiting for the working tree");
-      return { outcome: "cancelled" };
+      return finishWith("cancelled", undefined);
     }
     if (ctx.state.status !== "running" || ctx.state.error !== undefined) {
       ctx.state.status = "running";
@@ -1128,10 +1140,12 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
       outcome = "failed";
       value = undefined;
     }
+    // A cancellation that arrives after the body finished (even after it
+    // committed done/PASS) wins; the durable request is checked too.
     if (outcome === "ok" && (active.controller.signal.aborted || ctx.env.signal?.aborted || cancelRequested(ctx))) {
       outcome = "cancelled";
     }
-    return { outcome, value };
+    return finishWith(outcome, value);
   } catch (e) {
     // A failure before/around the guarded block (e.g. the pre-wait state write):
     // still release ownership in the finally below and report the run failed.
@@ -1142,7 +1156,7 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
       ctx.state.error = msg;
       ctx.run.ledger.record(ctx.state, { step: "error", status: "failed", note: msg });
     } catch {}
-    return { outcome: "failed" };
+    return finishWith("failed", undefined);
   } finally {
     cleanupActive();
     if (lock) lock.release();
@@ -1227,6 +1241,8 @@ export function terminalStatus(state: RunState, cancelled: boolean): void {
   if (cancelled) {
     state.status = "cancelled";
     state.verdict = "FAIL";
+    // a cancelled run is never left at phase done: resume re-verifies
+    if (state.phase === "done") state.phase = "verify";
   } else if (state.status !== "failed" && state.status !== "cancelled") {
     state.status = "done";
   }
@@ -1279,17 +1295,23 @@ export async function solveTask(env: TeamEnv, input: SolveInput): Promise<SolveR
     };
     ctx.run.ledger.saveState(ctx.state);
   }
-  const owned = await runOwned(ctx, async () => {
-    captureBase(env.cwd, ctx.runDir, env.runsDirRel);
-    await drive(ctx);
-    return finish(ctx, isCancelled(ctx));
-  });
-  // A cancellation that arrives after the body finished (its value may say
-  // done/PASS) still wins: apply and persist cancelled/FAIL, then rebuild.
-  if (owned.outcome === "cancelled" && (!owned.value || !owned.value.cancelled)) {
-    if (ctx.state.status !== "cancelled") markCancelled(ctx, "cancelled as the run finished");
-    return finish(ctx, true);
-  }
+  const settleSolve = (outcome: ExecOutcome, value?: SolveResult): SolveResult => {
+    if (outcome === "cancelled") {
+      if (value && value.cancelled) return value;
+      if (ctx.state.status !== "cancelled") markCancelled(ctx, "cancelled as the run finished");
+      return finish(ctx, true);
+    }
+    return value ?? finish(ctx, false);
+  };
+  const owned = await runOwned(
+    ctx,
+    async () => {
+      captureBase(env.cwd, ctx.runDir, env.runsDirRel);
+      await drive(ctx);
+      return finish(ctx, isCancelled(ctx));
+    },
+    settleSolve
+  );
   return owned.value ?? finish(ctx, false);
 }
 
@@ -1370,23 +1392,29 @@ export async function resumeRun(env: TeamEnv, runId: string): Promise<{ ok: bool
     run.state.status = "stalled";
     run.ledger.saveState(run.state);
   }
-  const owned = await runOwned(ctx, async () => {
-    if (!snapshotReady(ctx.runDir)) captureBase(env.cwd, ctx.runDir, env.runsDirRel);
-    ctx.run.ledger.record(ctx.state, {
-      step: "resume",
-      status: "ok",
-      note: `resuming from phase ${ctx.state.phase ?? "plan"}`,
-    });
-    await drive(ctx);
-    return finish(ctx, isCancelled(ctx));
-  });
-  let finished;
-  if (owned.outcome === "cancelled" && (!owned.value || !owned.value.cancelled)) {
-    if (ctx.state.status !== "cancelled") markCancelled(ctx, "cancelled as the run finished");
-    finished = finish(ctx, true);
-  } else {
-    finished = owned.value ?? finish(ctx, owned.outcome === "cancelled");
-  }
+  const settleResume = (outcome: ExecOutcome, value?: SolveResult): SolveResult => {
+    if (outcome === "cancelled") {
+      if (value && value.cancelled) return value;
+      if (ctx.state.status !== "cancelled") markCancelled(ctx, "cancelled as the run finished");
+      return finish(ctx, true);
+    }
+    return value ?? finish(ctx, false);
+  };
+  const owned = await runOwned(
+    ctx,
+    async () => {
+      if (!snapshotReady(ctx.runDir)) captureBase(env.cwd, ctx.runDir, env.runsDirRel);
+      ctx.run.ledger.record(ctx.state, {
+        step: "resume",
+        status: "ok",
+        note: `resuming from phase ${ctx.state.phase ?? "plan"}`,
+      });
+      await drive(ctx);
+      return finish(ctx, isCancelled(ctx));
+    },
+    settleResume
+  );
+  const finished = owned.value ?? finish(ctx, false);
   return { ok: finished.verdict === "PASS" && !finished.cancelled, report: finished.report };
 }
 
@@ -1411,6 +1439,20 @@ export async function runStep(
     run.state.status = "stalled";
     run.ledger.saveState(run.state);
   }
+  type StepValue = { ok: boolean; note: string; report: string };
+  const settleStep = (outcome: ExecOutcome, value: StepValue | undefined): StepValue => {
+    if (outcome === "cancelled") {
+      // body-handled cancellation keeps its own report
+      if (value && ctx.state.status === "cancelled") return { ...value, ok: false };
+      // the body may have committed its final state before cancellation arrived:
+      // apply and persist cancelled/FAIL and rebuild from that state (under lock)
+      if (ctx.state.status !== "cancelled") markCancelled(ctx, "cancelled as the step finished");
+      const files = safeChanged(ctx);
+      return { ok: false, note: value?.note ?? note, report: `cancelled as the step finished\n${buildReport(ctx, files, true)}` };
+    }
+    const files = safeChanged(ctx);
+    return { ok: false, note, report: `${note}\n${buildReport(ctx, files, ctx.state.status === "cancelled")}` };
+  };
   const owned = await runOwned(ctx, async () => {
     reloadState(ctx);
     if (feedback) {
@@ -1601,20 +1643,8 @@ export async function runStep(
     }
     const files = safeChanged(ctx);
     return { ok, note, report: `${note}\n${buildReport(ctx, files, ctx.state.status === "cancelled")}` };
-  });
-  if (owned.outcome === "ok" && owned.value) return { ok: owned.value.ok, report: owned.value.report };
-  if (owned.outcome === "cancelled") {
-    if (owned.value && ctx.state.status === "cancelled") {
-      // the body saw the cancellation itself and built its report
-      return { ok: false, report: owned.value.report };
-    }
-    // The body may have completed and returned a value (possibly having
-    // committed done/PASS) before cancellation arrived: apply and persist
-    // cancelled/FAIL now and rebuild the report from that final state.
-    if (ctx.state.status !== "cancelled") markCancelled(ctx, "cancelled as the step finished");
-    const files = safeChanged(ctx);
-    return { ok: false, report: `cancelled as the step finished\n${buildReport(ctx, files, true)}` };
-  }
+  }, settleStep);
+  if (owned.value) return { ok: owned.outcome === "ok" ? owned.value.ok : false, report: owned.value.report };
   const files = safeChanged(ctx);
   return { ok: false, report: `${note}\n${buildReport(ctx, files, ctx.state.status === "cancelled")}` };
 }
