@@ -180,10 +180,14 @@ prompt names, else `.`), so a run never stalls on its plan.
   verdict it had committed. Starting a manual step or resume retires the old
   verdict until verify commits a new one; a failed execution is always `FAIL`,
   and `resume` treats `phase: done` as success only when status is `done` and
-  the verdict is `PASS` (otherwise there is nothing to resume). Ownership is
-  registered inside one `try/finally`, so even a failure in the first state
-  write releases it. An explicit `resume` or manual step clears a stale
-  request.
+  the verdict is `PASS` (otherwise there is nothing to resume). A cancellation
+  that arrives after a manual step or driven run has already committed its
+  final state (even `done`/`PASS`) still wins: the owned outcome check honors
+  the abort signal and any durable cancel-request, sets and persists
+  `cancelled`/`FAIL`, moves a `done` phase back to `verify`, and rebuilds the
+  returned report from that final state. Ownership is registered inside one
+  `try/finally`, so even a failure in the first state write releases it. An
+  explicit `resume` or manual step clears a stale request.
 - **Judged only when needed**: the judge is skipped when the Check passed, no
   repair ran, the review passed and a deliverable exists (or when `samples` are
   the Check). With no deliverable the judge must affirm that no change was

@@ -183,6 +183,10 @@ function markCancelled(ctx: RunCtx, note = "cancelled before verify"): void {
   // Commit the terminal state first, then clear the request: a crash between
   // the two leaves either a handled request or a cancelled run, never neither.
   if (ctx.state.status !== "cancelled") {
+    // A cancelled run is not finished: if its phase was done (a manual verify
+    // that completed just as cancellation arrived), put it back to verify so
+    // a resume re-checks instead of treating it as done.
+    if (ctx.state.phase === "done") ctx.state.phase = "verify";
     ctx.state.status = "cancelled";
     ctx.state.verdict = "FAIL";
     ctx.run.ledger.record(ctx.state, { step: "cancel", status: "cancelled", note });
@@ -1124,7 +1128,9 @@ async function runOwned<T>(ctx: RunCtx, fn: () => Promise<T>): Promise<{ outcome
       outcome = "failed";
       value = undefined;
     }
-    if (outcome === "ok" && (active.controller.signal.aborted || ctx.env.signal?.aborted)) outcome = "cancelled";
+    if (outcome === "ok" && (active.controller.signal.aborted || ctx.env.signal?.aborted || cancelRequested(ctx))) {
+      outcome = "cancelled";
+    }
     return { outcome, value };
   } catch (e) {
     // A failure before/around the guarded block (e.g. the pre-wait state write):
@@ -1278,7 +1284,13 @@ export async function solveTask(env: TeamEnv, input: SolveInput): Promise<SolveR
     await drive(ctx);
     return finish(ctx, isCancelled(ctx));
   });
-  return owned.value ?? finish(ctx, owned.outcome === "cancelled");
+  // A cancellation that arrives after the body finished (its value may say
+  // done/PASS) still wins: apply and persist cancelled/FAIL, then rebuild.
+  if (owned.outcome === "cancelled" && (!owned.value || !owned.value.cancelled)) {
+    if (ctx.state.status !== "cancelled") markCancelled(ctx, "cancelled as the run finished");
+    return finish(ctx, true);
+  }
+  return owned.value ?? finish(ctx, false);
 }
 
 // ---- single steps on an existing run --------------------------------------
@@ -1368,7 +1380,13 @@ export async function resumeRun(env: TeamEnv, runId: string): Promise<{ ok: bool
     await drive(ctx);
     return finish(ctx, isCancelled(ctx));
   });
-  const finished = owned.value ?? finish(ctx, owned.outcome === "cancelled");
+  let finished;
+  if (owned.outcome === "cancelled" && (!owned.value || !owned.value.cancelled)) {
+    if (ctx.state.status !== "cancelled") markCancelled(ctx, "cancelled as the run finished");
+    finished = finish(ctx, true);
+  } else {
+    finished = owned.value ?? finish(ctx, owned.outcome === "cancelled");
+  }
   return { ok: finished.verdict === "PASS" && !finished.cancelled, report: finished.report };
 }
 
@@ -1584,8 +1602,19 @@ export async function runStep(
     const files = safeChanged(ctx);
     return { ok, note, report: `${note}\n${buildReport(ctx, files, ctx.state.status === "cancelled")}` };
   });
-  if (owned.value) return { ok: owned.outcome === "ok" ? owned.value.ok : false, report: owned.value.report };
-  if (owned.outcome === "cancelled") ok = false;
+  if (owned.outcome === "ok" && owned.value) return { ok: owned.value.ok, report: owned.value.report };
+  if (owned.outcome === "cancelled") {
+    if (owned.value && ctx.state.status === "cancelled") {
+      // the body saw the cancellation itself and built its report
+      return { ok: false, report: owned.value.report };
+    }
+    // The body may have completed and returned a value (possibly having
+    // committed done/PASS) before cancellation arrived: apply and persist
+    // cancelled/FAIL now and rebuild the report from that final state.
+    if (ctx.state.status !== "cancelled") markCancelled(ctx, "cancelled as the step finished");
+    const files = safeChanged(ctx);
+    return { ok: false, report: `cancelled as the step finished\n${buildReport(ctx, files, true)}` };
+  }
   const files = safeChanged(ctx);
   return { ok: false, report: `${note}\n${buildReport(ctx, files, ctx.state.status === "cancelled")}` };
 }
