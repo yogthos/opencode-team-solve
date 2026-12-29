@@ -5,6 +5,10 @@ description: Run a task through the team-solve team — an architect, a planner,
 
 # team-solve
 
+Run `/teamsolve` to opt the current session in and switch to the `architect`
+agent. Run `/teamsolve` again to restore the previous agent, or `build` when no
+previous agent was recorded. Selecting `architect` manually also opts in.
+
 The plugin registers the `architect` agent (chat with it; it runs the team for
 you), the hidden role subagents the plugin starts itself (`team-planner`,
 `team-ideator-architecture`, `team-ideator-implementation`, `team-solver`,

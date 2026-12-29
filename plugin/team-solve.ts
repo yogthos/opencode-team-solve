@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// OpenCode V2 plugin entry: registers the architect, the team role subagents,
-// the team_* tools, the skill and the per-role temperatures. Every role runs
+// OpenCode V2 plugin entry: registers the /teamsolve toggle, the architect,
+// the team role subagents, the team_* tools, the skill and the per-role temperatures. Every role runs
 // in a fresh child session; the loop itself lives in src/team/loop.ts.
 
 import { Plugin } from "@opencode/plugin";
@@ -29,6 +29,7 @@ export default Plugin.define({
   async setup(ctx) {
     const cwd = ctx.location.directory;
     const options = parseOptions(ctx.options, cwd);
+    const previousAgents = new Map<string, string>();
 
     // Agents: the architect (visible, primary-capable) and one hidden subagent
     // per role with its own permissions. `instructions` is added to the default
@@ -50,6 +51,24 @@ export default Plugin.define({
           agent.permissions = spec.permissions;
         });
       }
+    });
+
+    await ctx.command.transform((editor) => {
+      editor.add({
+        name: "teamsolve",
+        description: "Toggle team-solve architect for this session",
+        async execute({ sessionID }) {
+          const session = await ctx.session.get({ sessionID });
+          if (session.agent === ARCHITECT_AGENT_ID) {
+            const previous = previousAgents.get(sessionID) ?? "build";
+            previousAgents.delete(sessionID);
+            await ctx.session.switchAgent({ sessionID, agent: previous });
+            return;
+          }
+          previousAgents.set(sessionID, session.agent ?? "build");
+          await ctx.session.switchAgent({ sessionID, agent: ARCHITECT_AGENT_ID });
+        },
+      });
     });
 
     // Tools: the env is built per call so the role sessions are children of

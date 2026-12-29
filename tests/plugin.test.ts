@@ -34,10 +34,13 @@ type Script = Record<string, (prompt: string, c: { runDir: string; cwd: string }
 function fakeCtx(cwd: string, script: Script) {
   const agents = new Map<string, Record<string, unknown>>();
   const tools = new Map<string, { name: string; execute: (input: unknown, ctx: unknown) => Promise<{ content: string; metadata?: Record<string, unknown> }> }>();
+  const commands = new Map<string, { name: string; description?: string; execute: (input: { sessionID: string }) => Promise<void> }>();
   const skills = new Map<string, Record<string, unknown>>();
   const hooks: Record<string, Array<(e: Record<string, unknown>) => void>> = {};
   const created: Array<Record<string, unknown>> = [];
   const sessions = new Map<string, { agent: string; messages: HostMessage[] }>();
+  const selectedAgents = new Map<string, string | undefined>();
+  const agentSwitches: Array<{ sessionID: string; agent: string }> = [];
   let n = 0;
 
   const session = {
@@ -67,7 +70,12 @@ function fakeCtx(cwd: string, script: Script) {
       return {};
     },
     async get({ sessionID }: { sessionID: string }) {
-      return { id: sessionID, model: { providerID: "anthropic", id: "claude-sonnet-5-5" } };
+      const agent = selectedAgents.has(sessionID) ? selectedAgents.get(sessionID) : "build";
+      return { id: sessionID, agent, model: { providerID: "anthropic", id: "claude-sonnet-5-5" } };
+    },
+    async switchAgent({ sessionID, agent }: { sessionID: string; agent: string }) {
+      agentSwitches.push({ sessionID, agent });
+      selectedAgents.set(sessionID, agent);
     },
   };
 
@@ -81,6 +89,15 @@ function fakeCtx(cwd: string, script: Script) {
             const a = agents.get(id) ?? { id };
             fn(a);
             agents.set(id, a);
+          },
+        });
+      },
+    },
+    command: {
+      async transform(cb: (editor: { add: (command: { name: string; description?: string; execute: (input: { sessionID: string }) => Promise<void> }) => void }) => void) {
+        cb({
+          add(command) {
+            commands.set(command.name, command);
           },
         });
       },
@@ -108,6 +125,7 @@ function fakeCtx(cwd: string, script: Script) {
         (hooks[name] ??= []).push(cb);
       },
       get: session.get,
+      switchAgent: session.switchAgent,
       create: session.create,
       prompt: session.prompt,
       wait: session.wait,
@@ -115,7 +133,7 @@ function fakeCtx(cwd: string, script: Script) {
       interrupt: session.interrupt,
     },
   };
-  return { ctx, agents, tools, skills, hooks, created };
+  return { ctx, agents, commands, tools, skills, hooks, created, selectedAgents, agentSwitches };
 }
 
 function plannerScript(check: string) {
@@ -134,7 +152,7 @@ function plannerScript(check: string) {
 describe("opencode-team-solve plugin", () => {
   it("registers the architect, the hidden role subagents, the tools, the skill and the temperatures", async () => {
     const cwd = repo();
-    const { ctx, agents, tools, skills, hooks } = fakeCtx(cwd, {});
+    const { ctx, agents, commands, tools, skills, hooks } = fakeCtx(cwd, {});
     await plugin.setup(ctx as never);
 
     expect([...agents.keys()].sort()).toEqual([
@@ -191,6 +209,7 @@ describe("opencode-team-solve plugin", () => {
     expect(planner.permissions).toContainEqual({ action: "edit", resource: ".opencode/team-solve/**", effect: "allow" });
 
     expect([...tools.keys()].sort()).toEqual(["team_cancel", "team_run", "team_solve", "team_status"]);
+    expect(commands.get("teamsolve")?.description).toBe("Toggle team-solve architect for this session");
     expect(skills.has("team-solve")).toBe(true);
     expect(String(skills.get("team-solve")!.content)).toContain("team_solve");
 
@@ -201,6 +220,62 @@ describe("opencode-team-solve plugin", () => {
     const archEvent = { agent: "architect", options: {} as Record<string, unknown> };
     hooks["context"][0](archEvent);
     expect(archEvent.options.temperature).toBeUndefined();
+  });
+
+  it("registers /teamsolve without activating the architect", async () => {
+    const cwd = repo();
+    const { ctx, commands, selectedAgents, agentSwitches } = fakeCtx(cwd, {});
+    selectedAgents.set("one", "build");
+    await plugin.setup(ctx as never);
+    const toggle = commands.get("teamsolve")!;
+
+    expect(toggle).toBeDefined();
+    expect(agentSwitches).toEqual([]);
+    await toggle.execute({ sessionID: "one" });
+    expect(selectedAgents.get("one")).toBe("architect");
+    await toggle.execute({ sessionID: "one" });
+    expect(selectedAgents.get("one")).toBe("build");
+  });
+
+  it("keeps /teamsolve restore state independent per session", async () => {
+    const cwd = repo();
+    const { ctx, commands, selectedAgents } = fakeCtx(cwd, {});
+    selectedAgents.set("one", "build");
+    selectedAgents.set("two", "plan");
+    await plugin.setup(ctx as never);
+    const toggle = commands.get("teamsolve")!;
+
+    await toggle.execute({ sessionID: "one" });
+    await toggle.execute({ sessionID: "two" });
+    expect(selectedAgents.get("one")).toBe("architect");
+    expect(selectedAgents.get("two")).toBe("architect");
+    await toggle.execute({ sessionID: "one" });
+    await toggle.execute({ sessionID: "two" });
+    expect(selectedAgents.get("one")).toBe("build");
+    expect(selectedAgents.get("two")).toBe("plan");
+  });
+
+  it("falls back to build when architect was selected manually", async () => {
+    const cwd = repo();
+    const { ctx, commands, selectedAgents } = fakeCtx(cwd, {});
+    selectedAgents.set("one", "architect");
+    await plugin.setup(ctx as never);
+
+    await commands.get("teamsolve")!.execute({ sessionID: "one" });
+    expect(selectedAgents.get("one")).toBe("build");
+  });
+
+  it("restores build when the original session has no agent", async () => {
+    const cwd = repo();
+    const { ctx, commands, selectedAgents } = fakeCtx(cwd, {});
+    selectedAgents.set("one", undefined);
+    await plugin.setup(ctx as never);
+    const toggle = commands.get("teamsolve")!;
+
+    await toggle.execute({ sessionID: "one" });
+    expect(selectedAgents.get("one")).toBe("architect");
+    await toggle.execute({ sessionID: "one" });
+    expect(selectedAgents.get("one")).toBe("build");
   });
 
   it("team_solve runs end to end through the host session API with the architect's session as parent", async () => {

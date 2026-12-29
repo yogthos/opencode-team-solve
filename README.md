@@ -31,8 +31,7 @@ Load it by adding the checkout directory to `plugins` in
 ```jsonc
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": ["/absolute/path/to/opencode-team-solve"],
-  "default_agent": "architect"
+  "plugins": ["/absolute/path/to/opencode-team-solve"]
 }
 ```
 
@@ -42,12 +41,14 @@ Load the plugin one way per location: a project-local shim (for example
 a `plugins` entry for the same package registers the same plugin ID twice and
 the second entry fails with "Duplicate plugin ID".
 
-Then pick the **architect** agent (or set `default_agent` as above) and talk to
-it. Needs OpenCode >= 2.6.7 / `@opencode/plugin` 2.6.7 and Node >= 22.
+Then run `/teamsolve` to opt the current session in. The command switches that
+session to the **architect** agent; run it again to restore your previous agent
+(or `build` when there is no previous agent to restore). You can also select the
+architect manually. Needs OpenCode >= 2.6.7 / `@opencode/plugin` 2.6.7 and Node >= 22.
 
 ## Using it
 
-Talk to the architect in plain language:
+Once opted in, talk to the architect in plain language:
 
 > architect, fix the failing test in pkg/auth; `go test ./pkg/auth/...` must pass
 
