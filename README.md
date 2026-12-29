@@ -64,6 +64,42 @@ work always goes through the team.
 | `team_status({ run? })` | One run's state (verdict, Check, review, judge, steps, cost) or the recent runs. |
 | `team_cancel({ run? })` | Interrupts active role sessions. |
 
+### Headless automation
+
+An external agent can opt in explicitly with `--agent architect`:
+
+```bash
+opencode run \
+  --agent architect \
+  --auto \
+  --format json \
+  'Fix the failing tests in pkg/auth. Check: go test ./pkg/auth/...'
+```
+
+`--auto` approves permissions that are not explicitly denied, which is generally
+needed for unattended execution. The JSON event stream includes the architect's
+final verdict.
+
+An external agent using the OpenCode HTTP or client API can invoke the native
+`/teamsolve` command before submitting its task:
+
+```ts
+await client.session.command({
+  sessionID,
+  name: "teamsolve",
+  text: "",
+});
+
+await client.session.prompt({
+  sessionID,
+  text: task,
+});
+```
+
+`opencode run` has no `--command` flag, so passing `/teamsolve` as its message
+text does not invoke the command. Use `--agent architect` with the CLI, or
+`session.command` through the API.
+
 ## The loop
 
 ```
