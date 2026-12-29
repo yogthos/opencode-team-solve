@@ -1,7 +1,7 @@
 {
   "name": "opencode-team-solve",
   "version": "0.1.0",
-  "description": "An OpenCode plugin: chat with an architect that runs a ledger-based team (planner, ideators, solver, reviewer, repairer, judge) in fresh-context child sessions, and checks the work before it passes.",
+  "description": "An OpenCode plugin: chat with an architect that runs a ledger-based team (planner, architecture & design and implementation ideators and reviewers, solver, repairer, judge) in fresh-context child sessions, and checks the work before it passes.",
   "license": "MIT",
   "homepage": "https://github.com/yogthos/opencode-team-solve",
   "repository": {

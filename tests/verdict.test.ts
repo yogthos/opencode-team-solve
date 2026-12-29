@@ -19,6 +19,11 @@ describe("parseVerdict", () => {
     expect(parseVerdict("\n\n  verdict: PASS\nok")).toBe("PASS");
   });
 
+  it("stops at an explicit verdict: none, even when a later line says PASS", () => {
+    expect(parseVerdict("verdict: none\n# Architecture review\nverdict: PASS")).toBe("none");
+    expect(parseVerdict("Verdict: NONE")).toBe("none");
+  });
+
   it("returns none when the call narrates instead of answering", () => {
     expect(parseVerdict("Let me inspect the diff first.")).toBe("none");
     expect(parseVerdict("Looking at the change:\n- seems fine\n- tests pass")).toBe("none");

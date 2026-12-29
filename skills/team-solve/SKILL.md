@@ -1,13 +1,14 @@
 ---
 name: team-solve
-description: Run a task through the team-solve team — an architect, a planner, two independent ideators, a solver, a reviewer, a repairer and a judge — each in a fresh context, coordinated through a run ledger, with the work checked before it passes.
+description: Run a task through the team-solve team — an architect, a planner, two independent ideators (architecture & design, implementation details), a solver, two reviewers (architecture & design, implementation details), a repairer and a judge — each in a fresh context, coordinated through a run ledger, with the work checked before it passes.
 ---
 
 # team-solve
 
 The plugin registers the `architect` agent (chat with it; it runs the team for
 you), the hidden role subagents the plugin starts itself (`team-planner`,
-`team-ideator-a`, `team-ideator-b`, `team-solver`, `team-reviewer`,
+`team-ideator-architecture`, `team-ideator-implementation`, `team-solver`,
+`team-reviewer-architecture`, `team-reviewer-implementation`,
 `team-repairer`, `team-judge`), and four tools:
 
 | tool | what it does |
@@ -19,10 +20,11 @@ you), the hidden role subagents the plugin starts itself (`team-planner`,
 
 ## The loop
 
-plan → baseline → [reproduce] → [direct solve → Check] → ideate A ‖ B → solve →
-Check → (review → repair → Check)×rounds → [finalize → Check → review] → judge →
-verify. The run is a resumable phase machine; `state.json` records the next
-phase before each action, and `team_run step resume` continues a stalled run.
+plan → baseline → [reproduce] → [direct solve → Check] → ideate (architecture ‖
+implementation) → solve → Check → (review (architecture ‖ implementation) →
+repair → Check)×rounds → [finalize → Check → review] → judge → verify. The run
+is a resumable phase machine; `state.json` records the next phase before each
+action, and `team_run step resume` continues a stalled run.
 
 - **task.md** is the run's contract: Prompt (untouched), Deliverable, Check
   (one command that exits 0 when the work is right; `samples`;
@@ -49,8 +51,10 @@ phase before each action, and `team_run step resume` continues a stalled run.
   proven only by a genuine executed non-zero exit (not a timeout, abort, signal
   or spawn failure). A token-cutoff (`finish: length`) turn is never accepted
   for any role.
-- **Reviewer and judge** are separate fresh calls that see evidence, not the
-  team's chat. The judge has seen none of the team's reasoning.
+- **Reviewers and judge** are separate fresh calls that see evidence, not the
+  team's chat. The reviewers focus on architecture & design and on
+  implementation details; either failing fails the review. The judge has seen
+  none of the team's reasoning.
 - **Keep-best:** every tree that passed the Check is saved as `best.patch`; if
   a later round breaks it, verify puts the last passing tree back.
 
@@ -63,6 +67,7 @@ phase before each action, and `team_run step resume` continues a stalled run.
 - The roles never see the chat. Put what the person adds into `team_run`'s
   `feedback` or a new `team_solve`.
 - A run folder lives in `.opencode/team-solve/<run>/` and is never part of the
-  change: `task.md`, `plan.md`, `notes.md`, `proposal-a.md`, `proposal-b.md`,
-  `repro`, `changes.diff`, `round-N-check.log`, `review.md`, `repair.md`,
-  `verdict.md`, `state.json`.
+  change: `task.md`, `plan.md`, `notes.md`, `proposal-architecture.md`,
+  `proposal-implementation.md`, `repro`, `changes.diff`,
+  `round-N-check.log`, `review.md`, `review-architecture.md`,
+  `review-implementation.md`, `repair.md`, `verdict.md`, `state.json`.

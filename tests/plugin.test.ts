@@ -139,13 +139,14 @@ describe("opencode-team-solve plugin", () => {
 
     expect([...agents.keys()].sort()).toEqual([
       "architect",
-      "team-ideator-a",
-      "team-ideator-b",
+      "team-ideator-architecture",
+      "team-ideator-implementation",
       "team-judge",
       "team-planner",
       "team-repairer",
       "team-reproducer",
-      "team-reviewer",
+      "team-reviewer-architecture",
+      "team-reviewer-implementation",
       "team-solver",
     ]);
     const arch = agents.get("architect")!;
@@ -153,7 +154,12 @@ describe("opencode-team-solve plugin", () => {
     expect(arch.hidden).toBe(false);
     expect(String(arch.instructions)).toContain("You are the architect");
     expect(arch.permissions).toEqual([
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "read", resource: "*.env", effect: "ask" },
+      { action: "read", resource: "*.env.*", effect: "ask" },
+      { action: "read", resource: "*.env.example", effect: "allow" },
       { action: "edit", resource: "*", effect: "deny" },
+      { action: "write", resource: "*", effect: "deny" },
       { action: "subagent", resource: "*", effect: "deny" },
     ]);
     expect(arch.model).toBeUndefined();
@@ -162,11 +168,23 @@ describe("opencode-team-solve plugin", () => {
     expect(solver.mode).toBe("subagent");
     expect(solver.hidden).toBe(true);
     expect(String(solver.instructions)).toContain("You are the solver in a fresh context");
+    expect((solver.permissions as Array<Record<string, unknown>>)[0]).toEqual({ action: "*", resource: "*", effect: "allow" });
     expect(solver.permissions).toContainEqual({ action: "subagent", resource: "*", effect: "deny" });
 
-    const reviewer = agents.get("team-reviewer")!;
+    const reviewer = agents.get("team-reviewer-architecture")!;
     expect(reviewer.permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
     expect(String(reviewer.instructions)).toContain("verdict: PASS");
+    expect(String(reviewer.instructions)).toContain("architecture and design reviewer");
+    const implReviewer = agents.get("team-reviewer-implementation")!;
+    expect(implReviewer.permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
+    expect(String(implReviewer.instructions)).toContain("implementation reviewer");
+    expect(String(implReviewer.instructions)).toContain("verdict: PASS");
+    const archIdeator = agents.get("team-ideator-architecture")!;
+    expect(archIdeator.permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
+    expect(String(archIdeator.instructions)).toContain("architecture and design ideator");
+    const implIdeator = agents.get("team-ideator-implementation")!;
+    expect(implIdeator.permissions).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
+    expect(String(implIdeator.instructions)).toContain("implementation-details ideator");
 
     const planner = agents.get("team-planner")!;
     expect(String(planner.instructions)).toContain("You are the planner");
@@ -189,13 +207,14 @@ describe("opencode-team-solve plugin", () => {
     const cwd = repo();
     const { ctx, tools, created } = fakeCtx(cwd, {
       "team-planner": plannerScript("`test -f solution.txt`"),
-      "team-ideator-a": () => "Proposal A: create the file.",
-      "team-ideator-b": () => "Proposal B: use touch.",
+      "team-ideator-architecture": () => "Proposal A: create the file.",
+      "team-ideator-implementation": () => "Proposal B: use touch.",
       "team-solver": (_p, c) => {
         writeFileSync(join(c.cwd, "solution.txt"), "ok");
         return "done";
       },
-      "team-reviewer": () => "verdict: PASS\nall good",
+      "team-reviewer-architecture": () => "verdict: PASS\nall good",
+      "team-reviewer-implementation": () => "verdict: PASS\nall good",
     });
     await plugin.setup(ctx as never);
     const solve = tools.get("team_solve")!;
@@ -206,10 +225,11 @@ describe("opencode-team-solve plugin", () => {
     const agentsUsed = created.map((c) => c.agent);
     expect(agentsUsed).toEqual([
       "team-planner",
-      "team-ideator-a",
-      "team-ideator-b",
+      "team-ideator-architecture",
+      "team-ideator-implementation",
       "team-solver",
-      "team-reviewer",
+      "team-reviewer-architecture",
+      "team-reviewer-implementation",
     ]);
     expect(created.every((c) => c.parentID === "arch-session")).toBe(true);
     // children inherit the parent session's model explicitly

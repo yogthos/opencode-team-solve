@@ -26,7 +26,7 @@ export const TASK_TEMPLATE = `# Task
 
 ## Done when
 
-<!-- plan: what the reviewer and the judge check, one line each -->
+<!-- plan: what the reviewers and the judge check, one line each -->
 `;
 
 export interface ParsedTask {

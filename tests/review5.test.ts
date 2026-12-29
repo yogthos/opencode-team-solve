@@ -110,7 +110,7 @@ function planner(check = "`test -f solution.txt`"): Handler {
       `# Task\n\n## Prompt\n\n${prompt}\n\n## Deliverable\n\nchanges to this tree\n\n## Check\n\n${check}\n\n## Scope\n\n\`.\`\n\n## Done when\n\nsolution.txt exists with ok.\n`
     );
     writeFileSync(join(runDir, "plan.md"), "# Plan\n\nWrite solution.txt.\n");
-    writeFileSync(join(runDir, "notes.md"), "# Notes\n\n## Proposal A\n\n## Proposal B\n\n## Solver decision\n\n## Review\n\n## Repair\n\n## Judge\n");
+    writeFileSync(join(runDir, "notes.md"), "# Notes\n\n## Proposal (architecture & design)\n\n## Proposal (implementation)\n\n## Solver decision\n\n## Review\n\n## Repair\n\n## Judge\n");
     return "filled task.md, plan.md, notes.md";
   };
 }
@@ -125,10 +125,11 @@ function writeOk(_p: string, c: { cwd: string; runDir: string }): string {
 
 function happyHandlers(rt: Rt): void {
   rt.handlers["team-planner"] = planner("`bash check.sh`");
-  rt.handlers["team-ideator-a"] = () => "Proposal A.";
-  rt.handlers["team-ideator-b"] = () => "Proposal B.";
+  rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+  rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
   rt.handlers["team-solver"] = writeOk;
-  rt.handlers["team-reviewer"] = PASS_REVIEW;
+  rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+  rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
 }
 
 async function passingRun(): Promise<{ cwd: string; rt: Rt; runId: string; dir: string }> {

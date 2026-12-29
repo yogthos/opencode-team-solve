@@ -111,7 +111,7 @@ function planner(check = "`test -f solution.txt`"): Handler {
       `# Task\n\n## Prompt\n\n${prompt}\n\n## Deliverable\n\nchanges to this tree\n\n## Check\n\n${check}\n\n## Scope\n\n\`.\`\n\n## Done when\n\nsolution.txt exists with ok.\n`
     );
     writeFileSync(join(runDir, "plan.md"), "# Plan\n\nWrite solution.txt.\n");
-    writeFileSync(join(runDir, "notes.md"), "# Notes\n\n## Proposal A\n\n## Proposal B\n\n## Solver decision\n\n## Review\n\n## Repair\n\n## Judge\n");
+    writeFileSync(join(runDir, "notes.md"), "# Notes\n\n## Proposal (architecture & design)\n\n## Proposal (implementation)\n\n## Solver decision\n\n## Review\n\n## Repair\n\n## Judge\n");
     return "filled task.md, plan.md, notes.md";
   };
 }
@@ -126,10 +126,11 @@ function writeOk(_p: string, c: { cwd: string; runDir: string }): string {
 
 function happyHandlers(rt: Rt): void {
   rt.handlers["team-planner"] = planner();
-  rt.handlers["team-ideator-a"] = () => "Proposal A.";
-  rt.handlers["team-ideator-b"] = () => "Proposal B.";
+  rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+  rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
   rt.handlers["team-solver"] = writeOk;
-  rt.handlers["team-reviewer"] = PASS_REVIEW;
+  rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+  rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
 }
 
 async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
@@ -228,8 +229,8 @@ describe("reproducer cleanup failure stops the run", () => {
     installCheckScript(cwd);
     const rt = new Rt(cwd);
     rt.handlers["team-planner"] = planner("`bash check.sh` and reproduce");
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-reproducer"] = (_p, { runDir, cwd: project }) => {
       writeFileSync(join(project, "junk.txt"), "contamination\n");
       // destroy the repository so the harness cannot restore the project
@@ -240,7 +241,8 @@ describe("reproducer cleanup failure stops the run", () => {
       return "wrote repro";
     };
     rt.handlers["team-solver"] = writeOk;
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok", rounds: 0 });
     expect(res.status).toBe("failed");
     expect(res.verdict).toBe("FAIL");
@@ -250,9 +252,9 @@ describe("reproducer cleanup failure stops the run", () => {
     expect(state.phase).toBe("reproduce");
     expect(state.steps.some((s) => s.step === "reproduce-cleanup" && s.status === "failed")).toBe(true);
     // the loop stopped: no ideation, no solver, no review
-    expect(rt.callsTo("team-ideator-a")).toHaveLength(0);
+    expect(rt.callsTo("team-ideator-architecture")).toHaveLength(0);
     expect(rt.callsTo("team-solver")).toHaveLength(0);
-    expect(rt.callsTo("team-reviewer")).toHaveLength(0);
+    expect(rt.callsTo("team-reviewer-architecture")).toHaveLength(0);
   });
 });
 

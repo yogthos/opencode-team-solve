@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { git } from "../src/team/git.js";
 import { listRuns, openRun } from "../src/team/ledger.js";
-import { cancelRun, runStep, solveTask, statusReport, type TeamEnv } from "../src/team/loop.js";
+import { cancelRun, roleInstructions, runStep, solveTask, statusReport, type TeamEnv } from "../src/team/loop.js";
 import { DEFAULT_OPTIONS, type TeamSolveOptions } from "../src/team/options.js";
 import type { RoleRuntime, RoleStartRequest, RoleTurnResult } from "../src/team/runtime.js";
 
@@ -124,7 +124,7 @@ function planner(check = "`test -f solution.txt`"): Handler {
     writeFileSync(join(runDir, "plan.md"), "# Plan\n\nWrite solution.txt.\n");
     writeFileSync(
       join(runDir, "notes.md"),
-      "# Notes\n\n## Proposal A\n\n## Proposal B\n\n## Solver decision\n\n## Review\n\n## Repair\n\n## Judge\n"
+      "# Notes\n\n## Proposal (architecture & design)\n\n## Proposal (implementation)\n\n## Solver decision\n\n## Review\n\n## Repair\n\n## Judge\n"
     );
     return "filled task.md, plan.md, notes.md";
   };
@@ -151,14 +151,15 @@ function repairerWrites(content: string): Handler {
 }
 
 describe("solveTask — the team loop", () => {
-  it("runs plan → ideate A‖B → solve → check → review → verify and passes", async () => {
+  it("runs plan → ideate architecture‖implementation → solve → check → review → verify and passes", async () => {
     const cwd = repo();
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner();
-    rt.handlers["team-ideator-a"] = () => "Proposal A: write the file directly.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B: create it with a shell redirect.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A: write the file directly.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B: create it with a shell redirect.";
     rt.handlers["team-solver"] = solverWrites("ok");
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
 
     expect(res.verdict).toBe("PASS");
@@ -168,16 +169,17 @@ describe("solveTask — the team loop", () => {
     expect(res.files).toEqual(["solution.txt"]);
     expect(res.runRel).toBe(`${RUNS}/${res.run}`);
     expect(rt.callsTo("team-planner")).toHaveLength(1);
-    expect(rt.callsTo("team-ideator-a")).toHaveLength(1);
-    expect(rt.callsTo("team-ideator-b")).toHaveLength(1);
+    expect(rt.callsTo("team-ideator-architecture")).toHaveLength(1);
+    expect(rt.callsTo("team-ideator-implementation")).toHaveLength(1);
     expect(rt.callsTo("team-solver")).toHaveLength(1);
-    expect(rt.callsTo("team-reviewer")).toHaveLength(1);
+    expect(rt.callsTo("team-reviewer-architecture")).toHaveLength(1);
+    expect(rt.callsTo("team-reviewer-implementation")).toHaveLength(1);
     expect(rt.callsTo("team-judge")).toHaveLength(0);
 
     // all role sessions are children of the architect's session
     expect(rt.started.every((s) => s.parentID === "parent-architect")).toBe(true);
     // both ideators ran before the solver, and the ideator prompts carry the context
-    const ideator = rt.callsTo("team-ideator-a")[0];
+    const ideator = rt.callsTo("team-ideator-architecture")[0];
     expect(ideator).toContain("# task.md");
     expect(ideator).toContain("# plan.md");
     expect(ideator).toContain("README.md");
@@ -190,9 +192,11 @@ describe("solveTask — the team loop", () => {
       "plan.md",
       "notes.md",
       "context.md",
-      "proposal-a.md",
-      "proposal-b.md",
+      "proposal-architecture.md",
+      "proposal-implementation.md",
       "review.md",
+      "review-architecture.md",
+      "review-implementation.md",
       "changes.diff",
       "test-status.txt",
       "state.json",
@@ -212,6 +216,90 @@ describe("solveTask — the team loop", () => {
     expect(res.report).toContain("Check: command, passed");
   });
 
+  it("uses focused ideators and reviewers and keeps their individual reviews on disk", async () => {
+    const cwd = repo();
+    const rt = new FakeRuntime(cwd);
+    rt.handlers["team-planner"] = planner();
+    rt.handlers["team-ideator-architecture"] = () => "Architecture proposal: keep the write in one helper.";
+    rt.handlers["team-ideator-implementation"] = () => "Implementation proposal: write ok with writeFileSync.";
+    rt.handlers["team-solver"] = solverWrites("ok");
+    rt.handlers["team-reviewer-architecture"] = () => "verdict: PASS\narchitecture fits";
+    rt.handlers["team-reviewer-implementation"] = () => "verdict: PASS\nimplementation is correct";
+    const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
+
+    expect(res.verdict).toBe("PASS");
+    expect(rt.callsTo("team-ideator-architecture")[0]).toContain("the architecture and design ideator");
+    expect(rt.callsTo("team-ideator-implementation")[0]).toContain("the implementation-details ideator");
+    expect(rt.callsTo("team-solver")[0]).toContain("proposal-architecture.md and");
+    expect(rt.callsTo("team-solver")[0]).toContain("proposal-implementation.md");
+    expect(readFileSync(join(res.dir, "proposal-architecture.md"), "utf8")).toContain("Architecture proposal");
+    expect(readFileSync(join(res.dir, "proposal-implementation.md"), "utf8")).toContain("Implementation proposal");
+    expect(readFileSync(join(res.dir, "review-architecture.md"), "utf8")).toMatch(/^verdict: PASS/);
+    expect(readFileSync(join(res.dir, "review-implementation.md"), "utf8")).toMatch(/^verdict: PASS/);
+    const combined = readFileSync(join(res.dir, "review.md"), "utf8");
+    expect(combined).toMatch(/^verdict: PASS/);
+    expect(combined).toContain("# Architecture & design review");
+    expect(combined).toContain("architecture fits");
+    expect(combined).toContain("# Implementation review");
+    expect(combined).toContain("implementation is correct");
+  });
+
+  it("fails the review when either focused reviewer fails, and repairs on that verdict", async () => {
+    for (const failing of ["team-reviewer-architecture", "team-reviewer-implementation"] as const) {
+      const cwd = repo();
+      installCheckScript(cwd);
+      const rt = new FakeRuntime(cwd);
+      rt.handlers["team-planner"] = planner(CONTENT_CHECK);
+      rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+      rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
+      rt.handlers["team-solver"] = solverWrites("wrong");
+      let failingReviews = 0;
+      const failOnce: Handler = (p, c) => (++failingReviews === 1 ? FAIL_REVIEW(p, c) : PASS_REVIEW(p, c));
+      rt.handlers["team-reviewer-architecture"] = failing === "team-reviewer-architecture" ? failOnce : PASS_REVIEW;
+      rt.handlers["team-reviewer-implementation"] = failing === "team-reviewer-implementation" ? failOnce : PASS_REVIEW;
+      rt.handlers["team-repairer"] = repairerWrites("ok");
+      rt.handlers["team-judge"] = () => "verdict: PASS\nok";
+      const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
+
+      expect(res.verdict).toBe("PASS");
+      expect(res.review).toBe("PASS");
+      expect(rt.callsTo("team-repairer")).toHaveLength(1);
+      expect(rt.callsTo("team-reviewer-architecture")).toHaveLength(2);
+      expect(rt.callsTo("team-reviewer-implementation")).toHaveLength(2);
+      const notes = readFileSync(join(res.dir, "notes.md"), "utf8");
+      expect(notes).toContain("verdict: FAIL");
+      expect(notes).toContain("solution.txt has the wrong content");
+      expect(readFileSync(join(res.dir, "review.md"), "utf8")).toMatch(/^verdict: PASS/);
+    }
+  });
+
+  it("leaves the review as none when one focused reviewer gives no verdict, so the judge decides", async () => {
+    const cwd = repo();
+    const rt = new FakeRuntime(cwd);
+    rt.handlers["team-planner"] = planner();
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
+    rt.handlers["team-solver"] = solverWrites("ok");
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = () => "Let me look at this diff carefully.";
+    rt.handlers["team-judge"] = () => "verdict: PASS\nlooks right";
+    const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok", rounds: 0 });
+
+    expect(res.review).toBe("none");
+    expect(rt.callsTo("team-judge")).toHaveLength(1);
+    expect(res.verdict).toBe("PASS");
+    expect(readFileSync(join(res.dir, "review.md"), "utf8")).toMatch(/^verdict: none/);
+  });
+
+  it("gives the focused roles their own instructions", () => {
+    expect(roleInstructions("ideator-architecture")).toContain("architecture and design ideator");
+    expect(roleInstructions("ideator-implementation")).toContain("implementation-details ideator");
+    expect(roleInstructions("reviewer-architecture")).toContain("architecture and design reviewer");
+    expect(roleInstructions("reviewer-implementation")).toContain("implementation reviewer");
+    expect(roleInstructions("reviewer-architecture")).toContain("verdict: PASS");
+    expect(roleInstructions("reviewer-implementation")).toContain("verdict: PASS");
+  });
+
   it("nudges a role whose target is unmet, in the same session", async () => {
     const cwd = repo();
     const rt = new FakeRuntime(cwd);
@@ -221,10 +309,11 @@ describe("solveTask — the team loop", () => {
       expect(prompt).toContain("not done:");
       return fill(prompt, c);
     };
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("ok");
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
     expect(res.verdict).toBe("PASS");
     const plannerCalls = rt.calls.filter((c) => c.agent === "team-planner");
@@ -238,11 +327,12 @@ describe("solveTask — the team loop", () => {
     installCheckScript(cwd);
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner(CONTENT_CHECK);
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("wrong");
     let reviews = 0;
-    rt.handlers["team-reviewer"] = (p, c) => (++reviews === 1 ? FAIL_REVIEW(p, c) : PASS_REVIEW(p, c));
+    rt.handlers["team-reviewer-architecture"] = (p, c) => (++reviews === 1 ? FAIL_REVIEW(p, c) : PASS_REVIEW(p, c));
+    rt.handlers["team-reviewer-implementation"] = (p, c) => (++reviews === 1 ? FAIL_REVIEW(p, c) : PASS_REVIEW(p, c));
     rt.handlers["team-repairer"] = repairerWrites("ok");
     rt.handlers["team-judge"] = () => "verdict: PASS\nthe change does what the prompt asks";
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
@@ -253,13 +343,13 @@ describe("solveTask — the team loop", () => {
     expect(res.judge).toBe("PASS");
     expect(rt.callsTo("team-repairer")).toHaveLength(1);
     expect(rt.callsTo("team-repairer")[0]).toContain("repair round 1 of 2");
-    expect(rt.callsTo("team-reviewer")).toHaveLength(2);
+    expect(rt.callsTo("team-reviewer-architecture")).toHaveLength(2);
     expect(rt.callsTo("team-judge")).toHaveLength(1);
     expect(readFileSync(join(cwd, "solution.txt"), "utf8")).toBe("ok");
-    const reviewCall = rt.callsTo("team-reviewer")[0];
+    const reviewCall = rt.callsTo("team-reviewer-architecture")[0];
     expect(reviewCall).toContain("verdict: PASS` or `verdict: FAIL");
     expect(reviewCall).toContain("wrong");
-    expect(rt.callsTo("team-reviewer")[1]).toContain("Check status: 0 (the Check passed)");
+    expect(rt.callsTo("team-reviewer-architecture")[1]).toContain("Check status: 0 (the Check passed)");
   });
 
   it("stops the loop when a repair changed nothing, and reports FAIL", async () => {
@@ -267,10 +357,11 @@ describe("solveTask — the team loop", () => {
     installCheckScript(cwd);
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner(CONTENT_CHECK);
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("wrong");
-    rt.handlers["team-reviewer"] = FAIL_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = FAIL_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = FAIL_REVIEW;
     rt.handlers["team-repairer"] = (_p, { runDir }) => {
       writeFileSync(join(runDir, "repair.md"), "nothing to change\n");
       return "nothing";
@@ -281,7 +372,7 @@ describe("solveTask — the team loop", () => {
     const state = openRun(cwd, RUNS, res.run).state;
     expect(state.steps.some((s) => s.note?.includes("no progress"))).toBe(true);
     expect(res.report).toContain("team-solve FAIL");
-    expect(res.report).toContain("Reviewer:");
+    expect(res.report).toContain("Review:");
     expect(res.report).toContain("Repair: write");
   });
 
@@ -290,8 +381,8 @@ describe("solveTask — the team loop", () => {
     installCheckScript(cwd);
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner(CONTENT_CHECK);
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     let solves = 0;
     rt.handlers["team-solver"] = (p, c) => {
       solves++;
@@ -299,7 +390,8 @@ describe("solveTask — the team loop", () => {
       return solves === 1 ? solverWrites("ok")(p, c) : solverWrites("broken")(p, c);
     };
     let reviews = 0;
-    rt.handlers["team-reviewer"] = (p, c) => (++reviews === 1 ? FAIL_REVIEW(p, c) : PASS_REVIEW(p, c));
+    rt.handlers["team-reviewer-architecture"] = (p, c) => (++reviews === 1 ? FAIL_REVIEW(p, c) : PASS_REVIEW(p, c));
+    rt.handlers["team-reviewer-implementation"] = (p, c) => (++reviews === 1 ? FAIL_REVIEW(p, c) : PASS_REVIEW(p, c));
     rt.handlers["team-repairer"] = repairerWrites("broken");
     rt.handlers["team-judge"] = () => "verdict: PASS\nok";
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok", rounds: 1 });
@@ -315,14 +407,15 @@ describe("solveTask — the team loop", () => {
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner();
     rt.handlers["team-solver"] = solverWrites("ok");
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok", directFirst: true });
     expect(res.verdict).toBe("PASS");
-    expect(rt.callsTo("team-ideator-a")).toHaveLength(0);
-    expect(rt.callsTo("team-ideator-b")).toHaveLength(0);
+    expect(rt.callsTo("team-ideator-architecture")).toHaveLength(0);
+    expect(rt.callsTo("team-ideator-implementation")).toHaveLength(0);
     expect(rt.callsTo("team-solver")).toHaveLength(1);
     expect(rt.callsTo("team-solver")[0]).toContain("Write a first version of the deliverable early");
-    expect(rt.callsTo("team-solver")[0]).not.toContain("proposal-a.md");
+    expect(rt.callsTo("team-solver")[0]).not.toContain("proposal-architecture.md");
     expect(rt.callsTo("team-judge")).toHaveLength(0);
   });
 
@@ -336,14 +429,15 @@ describe("solveTask — the team loop", () => {
       solves++;
       return solves === 1 ? solverWrites("wrong")(p, c) : solverWrites("ok")(p, c);
     };
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok", directFirst: true });
     expect(res.verdict).toBe("PASS");
     expect(rt.callsTo("team-solver")).toHaveLength(2);
     expect(rt.callsTo("team-solver")[1]).toContain("A first attempt at the task is already in the tree and did not pass");
-    expect(rt.callsTo("team-ideator-a")).toHaveLength(1);
+    expect(rt.callsTo("team-ideator-architecture")).toHaveLength(1);
     expect(res.check?.round).toBe(1);
   });
 
@@ -352,10 +446,11 @@ describe("solveTask — the team loop", () => {
     installCheckScript(cwd, { alwaysFail: true });
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner(CONTENT_CHECK);
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("ok");
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
     expect(res.verdict).toBe("PASS");
     expect(res.check?.status).toBe(0);
@@ -369,10 +464,11 @@ describe("solveTask — the team loop", () => {
     const cwd = repo();
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner("judge");
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("ok");
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     rt.handlers["team-judge"] = () => "verdict: FAIL\nsolution.txt should not exist";
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
     expect(res.verdict).toBe("FAIL");
@@ -386,14 +482,15 @@ describe("solveTask — the team loop", () => {
     const cwd = repo();
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner();
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("ok");
-    rt.handlers["team-reviewer"] = () => "Let me look at this diff carefully.";
+    rt.handlers["team-reviewer-architecture"] = () => "Let me look at this diff carefully.";
+    rt.handlers["team-reviewer-implementation"] = () => "Let me look at this diff carefully.";
     rt.handlers["team-judge"] = () => "verdict: PASS\nok";
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok", rounds: 0 });
-    expect(rt.callsTo("team-reviewer")).toHaveLength(3);
-    expect(rt.callsTo("team-reviewer")[1]).toContain("not done:");
+    expect(rt.callsTo("team-reviewer-architecture")).toHaveLength(3);
+    expect(rt.callsTo("team-reviewer-architecture")[1]).toContain("not done:");
     expect(res.review).toBe("none");
     expect(rt.callsTo("team-judge")).toHaveLength(1);
     expect(res.verdict).toBe("PASS");
@@ -403,20 +500,23 @@ describe("solveTask — the team loop", () => {
     const cwd = repo();
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner();
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("ok");
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const origStart = rt.start.bind(rt);
     rt.start = async (req) => {
-      if (req.agent === "team-ideator-b") throw new Error("boom");
+      if (req.agent === "team-ideator-implementation") throw new Error("boom");
       return origStart(req);
     };
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
     expect(res.verdict).toBe("PASS");
     const state = openRun(cwd, RUNS, res.run).state;
-    expect(state.steps.some((s) => s.step === "ideate-b" && s.status === "failed" && s.note?.includes("boom"))).toBe(true);
-    expect(existsSync(join(res.dir, "proposal-b.md"))).toBe(false);
+    expect(state.steps.some((s) => s.step === "ideate-implementation" && s.status === "failed" && s.note?.includes("boom"))).toBe(true);
+    expect(existsSync(join(res.dir, "proposal-implementation.md"))).toBe(false);
+    expect(rt.callsTo("team-solver")[0]).toContain("proposal-architecture.md");
+    expect(rt.callsTo("team-solver")[0]).not.toContain("proposal-implementation.md");
   });
 
   it("a cancelled signal stops before verify and marks the run cancelled", async () => {
@@ -424,21 +524,22 @@ describe("solveTask — the team loop", () => {
     const rt = new FakeRuntime(cwd);
     const controller = new AbortController();
     rt.handlers["team-planner"] = planner();
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = (_p, { cwd: c }) => {
       writeFileSync(join(c, "solution.txt"), "ok");
       controller.abort();
       return "done";
     };
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const env = makeEnv(cwd, rt);
     env.signal = controller.signal;
     const res = await solveTask(env, { task: "Create solution.txt containing ok" });
     expect(res.cancelled).toBe(true);
     expect(res.status).toBe("cancelled");
     expect(res.verdict).toBe("FAIL");
-    expect(rt.callsTo("team-reviewer")).toHaveLength(0);
+    expect(rt.callsTo("team-reviewer-architecture")).toHaveLength(0);
   });
 });
 
@@ -448,10 +549,11 @@ describe("runStep / statusReport / cancelRun", () => {
     expect(statusReport(cwd, RUNS)).toContain("No team-solve runs");
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner();
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("ok");
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
     expect(listRuns(cwd, RUNS)).toEqual([res.run]);
     const list = statusReport(cwd, RUNS);
@@ -468,10 +570,11 @@ describe("runStep / statusReport / cancelRun", () => {
     const cwd = repo();
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner();
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("ok");
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
     const again = await runStep(makeEnv(cwd, rt), {
       run: res.run,
@@ -479,33 +582,82 @@ describe("runStep / statusReport / cancelRun", () => {
       feedback: "the person prefers terse code",
     });
     expect(again.ok).toBe(true);
-    expect(again.report).toContain("reviewer verdict: PASS");
+    expect(again.report).toContain("review verdict: PASS");
     expect(readFileSync(join(res.dir, "notes.md"), "utf8")).toContain("## Feedback\n\nthe person prefers terse code");
-    expect(rt.callsTo("team-reviewer")[1]).toContain("the person prefers terse code");
+    expect(rt.callsTo("team-reviewer-architecture")[1]).toContain("the person prefers terse code");
   });
 
   it("team_run solve reruns the solver and the Check on the existing run", async () => {
     const cwd = repo();
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner();
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("ok");
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
     const again = await runStep(makeEnv(cwd, rt), { run: res.run, step: "solve" });
     expect(again.report).toContain("solver: targets met; Check: command passed");
     expect(rt.callsTo("team-solver")).toHaveLength(2);
   });
 
+  it("team_run solve includes legacy A/B proposals when resuming an older run", async () => {
+    const cwd = repo();
+    const rt = new FakeRuntime(cwd);
+    rt.handlers["team-planner"] = planner();
+    rt.handlers["team-ideator-architecture"] = () => "Architecture proposal.";
+    rt.handlers["team-ideator-implementation"] = () => "Implementation proposal.";
+    rt.handlers["team-solver"] = solverWrites("ok");
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
+    const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
+    rmSync(join(res.dir, "proposal-architecture.md"));
+    rmSync(join(res.dir, "proposal-implementation.md"));
+    writeFileSync(join(res.dir, "proposal-a.md"), "The direct legacy approach.\n");
+    writeFileSync(join(res.dir, "proposal-b.md"), "The alternative legacy approach.\n");
+
+    await runStep(makeEnv(cwd, rt), { run: res.run, step: "solve" });
+
+    const prompt = rt.callsTo("team-solver").at(-1)!;
+    expect(prompt).toContain("proposal-a.md");
+    expect(prompt).toContain("proposal-b.md");
+    expect(prompt).not.toContain("proposal-architecture.md");
+    expect(prompt).not.toContain("proposal-implementation.md");
+  });
+
+  it("team_run ideate removes a stale proposal when its replacement fails", async () => {
+    const cwd = repo();
+    const rt = new FakeRuntime(cwd);
+    rt.handlers["team-planner"] = planner();
+    rt.handlers["team-ideator-architecture"] = () => "Old architecture proposal.";
+    rt.handlers["team-ideator-implementation"] = () => "Old implementation proposal.";
+    rt.handlers["team-solver"] = solverWrites("ok");
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
+    const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
+    rt.handlers["team-ideator-implementation"] = () => "Fresh implementation proposal.";
+    const origStart = rt.start.bind(rt);
+    rt.start = async (req) => {
+      if (req.agent === "team-ideator-architecture") throw new Error("architecture ideator unavailable");
+      return origStart(req);
+    };
+
+    await runStep(makeEnv(cwd, rt), { run: res.run, step: "ideate" });
+
+    expect(existsSync(join(res.dir, "proposal-architecture.md"))).toBe(false);
+    expect(readFileSync(join(res.dir, "proposal-implementation.md"), "utf8")).toContain("Fresh implementation proposal");
+  });
+
   it("fills task.md safely when the planner never delivers, using the Check the prompt names", async () => {
     const cwd = repo();
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = () => "sorry, I did nothing";
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("ok");
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const res = await solveTask(makeEnv(cwd, rt), {
       task: "Create solution.txt. Check: `test -f solution.txt` passes.",
     });
@@ -523,10 +675,11 @@ describe("runStep / statusReport / cancelRun", () => {
     installCheckScript(cwd);
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner("samples");
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("ok");
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     // make tests/ part of the repo so the Check can be samples
     const { mkdirSync } = await import("node:fs");
     mkdirSync(join(cwd, "tests"));
@@ -545,10 +698,11 @@ describe("runStep / statusReport / cancelRun", () => {
     installCheckScript(cwd);
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner(CONTENT_CHECK);
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("wrong");
-    rt.handlers["team-reviewer"] = FAIL_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = FAIL_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = FAIL_REVIEW;
     rt.handlers["team-repairer"] = repairerWrites("ok");
     rt.handlers["team-judge"] = () => "verdict: PASS\nok";
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok", rounds: 0 });
@@ -557,7 +711,7 @@ describe("runStep / statusReport / cancelRun", () => {
     const plan = await runStep(makeEnv(cwd, rt), { run: res.run, step: "plan" });
     expect(plan.report).toContain("the planner filled task.md, plan.md and notes.md");
     const ideate = await runStep(makeEnv(cwd, rt), { run: res.run, step: "ideate" });
-    expect(ideate.report).toContain("ideator A: ok; ideator B: ok");
+    expect(ideate.report).toContain("architecture ideator: ok; implementation ideator: ok");
     const repair = await runStep(makeEnv(cwd, rt), { run: res.run, step: "repair" });
     expect(repair.report).toContain("repairer: targets met; Check: command passed");
     const judge = await runStep(makeEnv(cwd, rt), { run: res.run, step: "judge" });
@@ -572,10 +726,11 @@ describe("runStep / statusReport / cancelRun", () => {
     const cwd = repo();
     const rt = new FakeRuntime(cwd);
     rt.handlers["team-planner"] = planner();
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = solverWrites("ok");
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok" });
     expect(await cancelRun(makeEnv(cwd, rt), res.run)).toContain("No active role sessions");
     expect(await cancelRun(makeEnv(cwd, rt))).toContain("No active role sessions");

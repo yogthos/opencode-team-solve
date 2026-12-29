@@ -77,7 +77,7 @@ describe("createHostRuntime", () => {
       push({ type: "idle", outcome: "succeeded" });
     });
     const rt = createHostRuntime(host.api, { timeoutMs: 2000, pollMs: 5 });
-    const { sessionID } = await rt.start({ agent: "team-reviewer", title: "t" });
+    const { sessionID } = await rt.start({ agent: "team-reviewer-architecture", title: "t" });
     const r = await rt.send(sessionID, "review this");
     expect(host.prompted).toEqual([{ sessionID, text: "review this" }]);
     expect(r.text).toBe("verdict: PASS\nall lines hold");

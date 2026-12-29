@@ -54,14 +54,15 @@ class Runtime implements RoleRuntime {
       writeFileSync(join(runDir, "notes.md"), "# Notes\n");
       return { sessionID, text: "planned", outcome: "succeeded", durationMs: 1 };
     }
-    if (agent === "team-ideator-a" || agent === "team-ideator-b") {
+    if (agent === "team-ideator-architecture" || agent === "team-ideator-implementation") {
       return { sessionID, text: "a proposal", outcome: "succeeded", durationMs: 1 };
     }
     if (agent === "team-solver") {
       writeFileSync(join(this.cwd, "solution.txt"), "ok");
       return { sessionID, text: "done", outcome: "succeeded", durationMs: 1 };
     }
-    if (agent === "team-reviewer") return { sessionID, text: "verdict: PASS\nfine", outcome: "succeeded", durationMs: 1 };
+    if (agent === "team-reviewer-architecture" || agent === "team-reviewer-implementation")
+      return { sessionID, text: "verdict: PASS\nfine", outcome: "succeeded", durationMs: 1 };
     return { sessionID, text: "", outcome: "succeeded", durationMs: 1 };
   }
   async interrupt() {}

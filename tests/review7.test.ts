@@ -111,20 +111,21 @@ function planner(check = "`test -f solution.txt`"): Handler {
       `# Task\n\n## Prompt\n\n${prompt}\n\n## Deliverable\n\nchanges to this tree\n\n## Check\n\n${check}\n\n## Scope\n\n\`.\`\n\n## Done when\n\nsolution.txt exists with ok.\n`
     );
     writeFileSync(join(runDir, "plan.md"), "# Plan\n\nWrite solution.txt.\n");
-    writeFileSync(join(runDir, "notes.md"), "# Notes\n\n## Proposal A\n\n## Proposal B\n\n## Solver decision\n\n## Review\n\n## Repair\n\n## Judge\n");
+    writeFileSync(join(runDir, "notes.md"), "# Notes\n\n## Proposal (architecture & design)\n\n## Proposal (implementation)\n\n## Solver decision\n\n## Review\n\n## Repair\n\n## Judge\n");
     return "filled task.md, plan.md, notes.md";
   };
 }
 
 function happy(rt: Rt): void {
   rt.handlers["team-planner"] = planner("`bash check.sh`");
-  rt.handlers["team-ideator-a"] = () => "Proposal A.";
-  rt.handlers["team-ideator-b"] = () => "Proposal B.";
+  rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+  rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
   rt.handlers["team-solver"] = (_p, c) => {
     writeFileSync(join(c.cwd, "solution.txt"), "ok");
     return "done";
   };
-  rt.handlers["team-reviewer"] = () => "verdict: PASS\nall lines hold";
+  rt.handlers["team-reviewer-architecture"] = () => "verdict: PASS\nall lines hold";
+  rt.handlers["team-reviewer-implementation"] = () => "verdict: PASS\nall lines hold";
 }
 
 async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
@@ -209,8 +210,8 @@ describe("late correction and change capture happen under the lock", () => {
       return "planned";
     };
     rt.handlers["team-planner"] = plannerFor;
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = async (_p, c) => {
       const prompt = readFileSync(join(c.runDir, "prompt.md"), "utf8");
       const file = prompt.includes("alpha") ? "alpha.txt" : "beta.txt";
@@ -218,7 +219,8 @@ describe("late correction and change capture happen under the lock", () => {
       writeFileSync(join(c.cwd, file), "ok\n");
       return "done";
     };
-    rt.handlers["team-reviewer"] = () => "verdict: PASS\nok";
+    rt.handlers["team-reviewer-architecture"] = () => "verdict: PASS\nok";
+    rt.handlers["team-reviewer-implementation"] = () => "verdict: PASS\nok";
 
     const envA = makeEnv(cwd, rt);
     const envB = makeEnv(cwd, rt);

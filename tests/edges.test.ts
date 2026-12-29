@@ -103,6 +103,8 @@ describe("prompt caps", () => {
     expect(first).not.toContain("switch to a DIFFERENT approach");
     const second = repairUserMessage(".runs/r", 2, 3, "keep it small");
     expect(second).toContain("switch to a DIFFERENT approach");
+    expect(second).toContain("proposal files in the run folder and the alternatives in plan.md");
+    expect(second).not.toContain("proposals in notes.md");
     expect(second).toContain("keep it small");
   });
 });

@@ -129,7 +129,7 @@ function planner(check = "`test -f solution.txt`"): Handler {
       `# Task\n\n## Prompt\n\n${prompt}\n\n## Deliverable\n\nchanges to this tree\n\n## Check\n\n${check}\n\n## Scope\n\n\`.\`\n\n## Done when\n\nsolution.txt exists with ok.\n`
     );
     writeFileSync(join(runDir, "plan.md"), "# Plan\n\nWrite solution.txt.\n");
-    writeFileSync(join(runDir, "notes.md"), "# Notes\n\n## Proposal A\n\n## Proposal B\n\n## Solver decision\n\n## Review\n\n## Repair\n\n## Judge\n");
+    writeFileSync(join(runDir, "notes.md"), "# Notes\n\n## Proposal (architecture & design)\n\n## Proposal (implementation)\n\n## Solver decision\n\n## Review\n\n## Repair\n\n## Judge\n");
     return "filled task.md, plan.md, notes.md";
   };
 }
@@ -145,10 +145,11 @@ function writeOk(_p: string, c: { cwd: string; runDir: string }): string {
 
 function happyHandlers(rt: Rt): void {
   rt.handlers["team-planner"] = planner();
-  rt.handlers["team-ideator-a"] = () => "Proposal A.";
-  rt.handlers["team-ideator-b"] = () => "Proposal B.";
+  rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+  rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
   rt.handlers["team-solver"] = writeOk;
-  rt.handlers["team-reviewer"] = PASS_REVIEW;
+  rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+  rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
 }
 
 async function waitFor(cond: () => boolean, ms = 3000): Promise<void> {
@@ -165,10 +166,11 @@ describe("cancellation during verify", () => {
     installCheckScript(cwd);
     const rt = new Rt(cwd);
     rt.handlers["team-planner"] = planner("`bash check.sh`");
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-solver"] = writeOk;
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok", rounds: 0 });
     expect(res.verdict).toBe("PASS");
     expect(existsSync(join(res.dir, "best.patch"))).toBe(true);
@@ -236,9 +238,9 @@ describe("remote cancellation coverage", () => {
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok", rounds: 0 });
     expect(openRun(cwd, RUNS, res.run).state.status).toBe("done");
     // a manual review that hangs: the persisted status moves to running while it executes
-    rt.hang.add("team-reviewer");
+    rt.hang.add("team-reviewer-architecture");
     const pending = runStep(makeEnv(cwd, rt), { run: res.run, step: "review" });
-    await waitFor(() => rt.callsTo("team-reviewer").length === 2);
+    await waitFor(() => rt.callsTo("team-reviewer-architecture").length === 2);
     await waitFor(() => {
       try {
         return JSON.parse(readFileSync(join(res.dir, "state.json"), "utf8")).status === "running";
@@ -261,10 +263,11 @@ describe("remote cancellation coverage", () => {
     const now = () => fixed;
     const rta = new Rt(a);
     rta.handlers["team-planner"] = planner();
-    rta.handlers["team-ideator-a"] = () => "Proposal A.";
-    rta.handlers["team-ideator-b"] = () => "Proposal B.";
+    rta.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rta.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rta.hang.add("team-solver");
-    rta.handlers["team-reviewer"] = PASS_REVIEW;
+    rta.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rta.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const rtb = new Rt(b);
     const envA = makeEnv(a, rta, {}, now);
     const envB = makeEnv(b, rtb, {}, now);
@@ -324,8 +327,8 @@ describe("reproducer contamination", () => {
     installCheckScript(cwd);
     const rt = new Rt(cwd);
     rt.handlers["team-planner"] = planner("`bash check.sh` and reproduce");
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     rt.handlers["team-reproducer"] = (_p, { runDir, cwd: project }) => {
       // unauthorised shell write into the project alongside the real artifact
       writeFileSync(join(project, "junk.txt"), "contamination\n");
@@ -335,7 +338,8 @@ describe("reproducer contamination", () => {
       return "wrote repro";
     };
     rt.handlers["team-solver"] = writeOk;
-    rt.handlers["team-reviewer"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = PASS_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = PASS_REVIEW;
     const res = await solveTask(makeEnv(cwd, rt), { task: "Create solution.txt containing ok", rounds: 0 });
     expect(res.verdict).toBe("PASS");
     expect(existsSync(join(cwd, "junk.txt"))).toBe(false);
@@ -367,8 +371,8 @@ describe("persistence-boundary invariants", () => {
     installCheckScript(cwd);
     const rt = new Rt(cwd);
     rt.handlers["team-planner"] = planner("`bash check.sh`");
-    rt.handlers["team-ideator-a"] = () => "Proposal A.";
-    rt.handlers["team-ideator-b"] = () => "Proposal B.";
+    rt.handlers["team-ideator-architecture"] = () => "Proposal A.";
+    rt.handlers["team-ideator-implementation"] = () => "Proposal B.";
     let solverN = 0;
     rt.handlers["team-solver"] = async (_p, c) => {
       solverN++;
@@ -384,7 +388,8 @@ describe("persistence-boundary invariants", () => {
       writeFileSync(join(c.runDir, "repair.md"), `wrote wrong-r${repairN}\n`);
       return "repaired";
     };
-    rt.handlers["team-reviewer"] = FAIL_REVIEW;
+    rt.handlers["team-reviewer-architecture"] = FAIL_REVIEW;
+    rt.handlers["team-reviewer-implementation"] = FAIL_REVIEW;
     rt.handlers["team-judge"] = () => "verdict: FAIL\nno";
     const snapshots: Array<Record<string, unknown>> = [];
     const poll = setInterval(() => {

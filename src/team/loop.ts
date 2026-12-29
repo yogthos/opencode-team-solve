@@ -25,13 +25,14 @@ import { acquireWorktreeLock, lockHolder, LockCancelledError, type WorktreeLock 
 import { MAX_ROUNDS, parseModelRef, type ModelRef, type TeamSolveOptions } from "./options.js";
 import {
   ARCHITECT_INSTRUCTIONS,
-  IDEATOR_A_INSTRUCTIONS,
-  IDEATOR_B_INSTRUCTIONS,
+  IDEATOR_ARCHITECTURE_INSTRUCTIONS,
+  IDEATOR_IMPLEMENTATION_INSTRUCTIONS,
   JUDGE_INSTRUCTIONS,
   PLANNER_INSTRUCTIONS,
   REPAIRER_INSTRUCTIONS,
   REPRODUCER_INSTRUCTIONS,
-  REVIEWER_INSTRUCTIONS,
+  REVIEWER_ARCHITECTURE_INSTRUCTIONS,
+  REVIEWER_IMPLEMENTATION_INSTRUCTIONS,
   SOLVER_INSTRUCTIONS,
   finalizeUserMessage,
   judgeUserMessage,
@@ -494,17 +495,36 @@ function stepContext(ctx: RunCtx): void {
   gatherContext({ cwd: ctx.env.cwd, runDir: ctx.runDir, taskMd, planMd, excludeRel: ctx.env.runsDirRel });
 }
 
-async function stepIdeate(ctx: RunCtx): Promise<{ a: boolean; b: boolean }> {
+async function stepIdeate(ctx: RunCtx): Promise<{ architecture: boolean; implementation: boolean }> {
+  for (const file of ["proposal-architecture.md", "proposal-implementation.md", "proposal-a.md", "proposal-b.md"]) {
+    ctx.run.ledger.remove(file);
+  }
   const context = ctx.run.ledger.read("context.md") ?? "";
   const ask = () => (text: string) =>
     text.trim().length > 0 ? [] : ["your reply was empty: answer with the proposal alone, in markdown, five lines at least"];
-  const [a, b] = await Promise.all([
-    runAgent(ctx, "ideator-a", "ideate-a", undefined, ideateUserMessage(context, "a"), ask(), { maxNudges: 1 }),
-    runAgent(ctx, "ideator-b", "ideate-b", undefined, ideateUserMessage(context, "b"), ask(), { maxNudges: 1 }),
+  const [architecture, implementation] = await Promise.all([
+    runAgent(
+      ctx,
+      "ideator-architecture",
+      "ideate-architecture",
+      undefined,
+      ideateUserMessage(context, "architecture"),
+      ask(),
+      { maxNudges: 1 }
+    ),
+    runAgent(
+      ctx,
+      "ideator-implementation",
+      "ideate-implementation",
+      undefined,
+      ideateUserMessage(context, "implementation"),
+      ask(),
+      { maxNudges: 1 }
+    ),
   ]);
-  if (a.ok && a.text.trim()) ctx.run.ledger.write("proposal-a.md", `${a.text.trim()}\n`);
-  if (b.ok && b.text.trim()) ctx.run.ledger.write("proposal-b.md", `${b.text.trim()}\n`);
-  return { a: a.ok, b: b.ok };
+  if (architecture.ok && architecture.text.trim()) ctx.run.ledger.write("proposal-architecture.md", `${architecture.text.trim()}\n`);
+  if (implementation.ok && implementation.text.trim()) ctx.run.ledger.write("proposal-implementation.md", `${implementation.text.trim()}\n`);
+  return { architecture: architecture.ok, implementation: implementation.ok };
 }
 
 function solveProblems(ctx: RunCtx): string[] {
@@ -517,7 +537,9 @@ async function stepSolve(
   ctx: RunCtx,
   opts: { direct: boolean; afterFailedDirect: boolean; round: number; feedback?: string }
 ): Promise<boolean> {
-  let msg = solveUserMessage(ctx.runRel, { direct: opts.direct, afterFailedDirect: opts.afterFailedDirect });
+  const currentProposals = ["proposal-architecture.md", "proposal-implementation.md"].filter((file) => ctx.run.ledger.exists(file));
+  const proposals = currentProposals.length > 0 ? currentProposals : ["proposal-a.md", "proposal-b.md"].filter((file) => ctx.run.ledger.exists(file));
+  let msg = solveUserMessage(ctx.runRel, { direct: opts.direct, afterFailedDirect: opts.afterFailedDirect, proposals });
   if (opts.feedback) msg += `\n\nThe person added this to the chat:\n${opts.feedback}`;
   const r = await runAgent(ctx, "solver", "solve", opts.round, msg, () => solveProblems(ctx));
   return r.ok;
@@ -676,6 +698,13 @@ async function stepTest(ctx: RunCtx, round: number): Promise<CheckRun> {
   return runCheckStep(ctx, round, "test");
 }
 
+// A review passes only when both focused reviewers pass; either failing fails
+// it, and a reviewer that gave no valid verdict leaves the review as none.
+function combineReviewVerdicts(verdicts: Verdict[]): Verdict {
+  if (verdicts.includes("FAIL")) return "FAIL";
+  return verdicts.every((v) => v === "PASS") ? "PASS" : "none";
+}
+
 async function stepReview(ctx: RunCtx, round: number, feedback?: string): Promise<Verdict> {
   const taskMd = ctx.run.ledger.read("task.md") ?? "";
   const ch = computeChanges(ctx.env.cwd, ctx.runDir, ctx.env.runsDirRel);
@@ -687,15 +716,24 @@ async function stepReview(ctx: RunCtx, round: number, feedback?: string): Promis
     round,
   });
   if (feedback) msg += `\n\nThe person added this to the chat:\n${feedback}`;
-  const r = await runAgent(ctx, "reviewer", "review", round, msg, (text) =>
+  const target = (text: string) =>
     parseVerdict(text) === "none"
       ? ["your reply must start with the line `verdict: PASS` or `verdict: FAIL`, then the findings"]
-      : []
-  );
-  const verdict: Verdict = r.ok && r.completed ? parseVerdict(r.text) : "none";
-  const body = r.text.trim() || "(no verdict: the reviewer's turn did not complete)\n";
-  ctx.run.ledger.write("review.md", r.text);
-  ctx.run.ledger.append("notes.md", `\n## Review (round ${round})\n\n${body}\n`);
+      : [];
+  const [arch, impl] = await Promise.all([
+    runAgent(ctx, "reviewer-architecture", "review-architecture", round, msg, target),
+    runAgent(ctx, "reviewer-implementation", "review-implementation", round, msg, target),
+  ]);
+  const archVerdict: Verdict = arch.ok && arch.completed ? parseVerdict(arch.text) : "none";
+  const implVerdict: Verdict = impl.ok && impl.completed ? parseVerdict(impl.text) : "none";
+  const verdict = combineReviewVerdicts([archVerdict, implVerdict]);
+  const archBody = arch.text.trim() || "(no verdict: the architecture and design reviewer's turn did not complete)";
+  const implBody = impl.text.trim() || "(no verdict: the implementation reviewer's turn did not complete)";
+  ctx.run.ledger.write("review-architecture.md", arch.text);
+  ctx.run.ledger.write("review-implementation.md", impl.text);
+  const combined = `verdict: ${verdict}\n\n# Architecture & design review\n\n${archBody}\n\n# Implementation review\n\n${implBody}\n`;
+  ctx.run.ledger.write("review.md", combined);
+  ctx.run.ledger.append("notes.md", `\n## Review (round ${round})\n\n${combined}\n`);
   ctx.state.review = verdict;
   ctx.run.ledger.saveState(ctx.state);
   return verdict;
@@ -1224,7 +1262,7 @@ export function buildReport(ctx: RunCtx, files: string[], cancelled: boolean): s
   const judge = ctx.run.ledger.read("verdict.md") ?? "";
   const checkLog = ctx.run.ledger.read(`round-${s.check?.round ?? 0}-check.log`) ?? ctx.run.ledger.read("test-output.log") ?? "";
   if (verdict === "FAIL" || s.review === "FAIL") {
-    if (review) lines.push("", "Reviewer:", head(review.trim(), 1500));
+    if (review) lines.push("", "Review:", head(review.trim(), 1500));
     if (judge) lines.push("", "Judge:", head(judge.trim(), 1000));
     if (s.check?.status === 1) lines.push("", "Check (tail):", tail(checkLog.trim(), 1200));
   } else if (s.review && s.review !== "PASS") {
@@ -1525,8 +1563,8 @@ export async function runStep(
           break;
         }
         ctx.state.round = Math.max(1, round);
-        ok = r.a || r.b;
-        note = `ideator A: ${r.a ? "ok" : "failed"}; ideator B: ${r.b ? "ok" : "failed"} (proposal-a.md, proposal-b.md)`;
+        ok = r.architecture || r.implementation;
+        note = `architecture ideator: ${r.architecture ? "ok" : "failed"}; implementation ideator: ${r.implementation ? "ok" : "failed"} (proposal-architecture.md, proposal-implementation.md)`;
         setPhase(ctx, "solve");
         break;
       }
@@ -1554,7 +1592,7 @@ export async function runStep(
           ok = false;
           break;
         }
-        note = `reviewer verdict: ${v}`;
+        note = `review verdict: ${v}`;
         const check = ctx.state.check;
         if (v !== "FAIL" && check?.status === 0) saveBest(ctx, r);
         ok = v === "PASS";
@@ -1758,14 +1796,16 @@ export function roleInstructions(roleId: RoleId | "architect"): string {
   switch (roleId) {
     case "planner":
       return PLANNER_INSTRUCTIONS;
-    case "ideator-a":
-      return IDEATOR_A_INSTRUCTIONS;
-    case "ideator-b":
-      return IDEATOR_B_INSTRUCTIONS;
+    case "ideator-architecture":
+      return IDEATOR_ARCHITECTURE_INSTRUCTIONS;
+    case "ideator-implementation":
+      return IDEATOR_IMPLEMENTATION_INSTRUCTIONS;
     case "solver":
       return SOLVER_INSTRUCTIONS;
-    case "reviewer":
-      return REVIEWER_INSTRUCTIONS;
+    case "reviewer-architecture":
+      return REVIEWER_ARCHITECTURE_INSTRUCTIONS;
+    case "reviewer-implementation":
+      return REVIEWER_IMPLEMENTATION_INSTRUCTIONS;
     case "repairer":
       return REPAIRER_INSTRUCTIONS;
     case "judge":

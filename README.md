@@ -1,9 +1,11 @@
 # opencode-team-solve
 
 An OpenCode (V2) plugin: you chat with an **architect**, and the architect runs a
-team of fresh-context roles on the work — a planner, two independent ideators, a
-solver, a reviewer, a repairer and a judge — coordinated through an on-disk
-ledger, with the work checked before the run passes.
+team of fresh-context roles on the work — a planner, two independent ideators
+(architecture & design, implementation details), a solver, two reviewers
+(architecture & design, implementation details), a repairer and a judge —
+coordinated through an on-disk ledger, with the work checked before the run
+passes.
 
 The method is [GVS5H](https://github.com/slee-persis/GVS5H) (Lee, 2026):
 ledger-based zero-shot self-orchestration — every role is the same model in a
@@ -64,8 +66,8 @@ work always goes through the team.
 ## The loop
 
 ```
-plan → baseline → [reproduce] → [direct solve → check] → ideate A ‖ B → solve → check
-     → (review → repair → check)* → [finalize → check → review] → judge → verify
+plan → baseline → [reproduce] → [direct solve → check] → ideate (architecture ‖ implementation) → solve → check
+     → (review (architecture ‖ implementation) → repair → check)* → [finalize → check → review] → judge → verify
 ```
 
 The run is a resumable phase machine: `state.json` records the next phase before
@@ -76,10 +78,11 @@ each action, so a crashed or cancelled run resumes from where it stopped
 |---|---|---|---|
 | **architect** | read + shell, no edit, no subagent | you chat with it | turns your request into `team_solve`; reports the verdict honestly |
 | **planner** | read/glob/grep + edit *inside the run folder only* | fresh child | fills `task.md`, writes `plan.md` (decomposition, 2–3 approaches) and `notes.md` (the ledger headings) |
-| **ideator A** | none | fresh child, parallel with B | one concrete proposal: the most direct approach that meets every line of Done when |
-| **ideator B** | none | fresh child, parallel with A | an alternative from a different family, with tradeoffs |
+| **architecture & design ideator** | none | fresh child, parallel with implementation ideator | one concrete proposal for the architecture and design: where the change belongs, structure, boundaries, interfaces, invariants, tradeoffs |
+| **implementation ideator** | none | fresh child, parallel with architecture & design ideator | one concrete proposal for the implementation details: exact files and edits in order, algorithms, edge cases, failure modes, how the Check shows it |
 | **solver** | full, minus `subagent` | fresh child | picks and records an approach in `notes.md`, does the work within Scope, runs the Check |
-| **reviewer** | none | fresh child | reads `task.md` + the diff + the Check log + the Scope report → `verdict: PASS\|FAIL` + repair instructions |
+| **architecture & design reviewer** | none | fresh child, parallel with implementation reviewer | reads `task.md` + the diff + the Check log + the Scope report → focus on architecture and design → `verdict: PASS\|FAIL` + repair instructions |
+| **implementation reviewer** | none | fresh child, parallel with architecture & design reviewer | reads the same evidence → focus on implementation details → `verdict: PASS\|FAIL` + repair instructions; either reviewer failing fails the review |
 | **repairer** | full, minus `subagent` | fresh child per round | fixes what the review failed; round ≥ 2 says to switch approach if the Check keeps failing |
 | **judge** | none | fresh child, saw none of the reasoning | decides fit to the Prompt: `verdict: PASS\|FAIL` |
 | **reproducer** | full, minus `subagent` | fresh child (only when the Check says `reproduce`) | writes `<run>/repro`; the harness proves it fails on a clean copy of the tree as found |
@@ -97,7 +100,7 @@ the baseline, the round budget, the no-progress guard, keep-best, the verdict.
   `samples` (`tests/N.in` vs `.out`), or `judge` (nothing to run), plus
   `reproduce` when the request describes wrong behaviour;
 - **Scope** — the files/directories the work may touch, in backticks;
-- **Done when** — what the reviewer and the judge check, in the prompt's terms.
+- **Done when** — what the reviewers and the judge check, in the prompt's terms.
 
 A section the planner left out or got wrong is filled safely (the Check from
 the command your prompt names, else `judge`; the Scope from the paths your
@@ -202,7 +205,7 @@ prompt names, else `.`), so a run never stalls on its plan.
   tries one solver turn before ideation; if the Check passes, the ideators are
   skipped.
 - **GVS5H temperatures** by role: planner 0.3, ideators 0.4, solver/repairer/
-  reviewer/judge 0.2 (disable with `temperatures: false`).
+  reviewers/judge 0.2 (disable with `temperatures: false`).
 
 ### Processes and the Check
 
@@ -242,10 +245,10 @@ the folder is excluded from every diff — it is never part of the change):
 
 ```
 task.md plan.md notes.md context.md prompt.md
-proposal-a.md proposal-b.md
+proposal-architecture.md proposal-implementation.md
 repro (executable, when the Check says reproduce)  repro-baseline.log  repro-baseline-status.txt
 changes.diff round-N-check.log round-N-status.txt round-0-check.log
-review.md repair.md verdict.md verdict-line.txt
+review.md review-architecture.md review-implementation.md repair.md verdict.md verdict-line.txt
 baseline-check.log test-output.log test-status.txt check-kind.txt
 best.patch untracked-base.json untracked-base/<path>
 state.json
@@ -322,7 +325,7 @@ Plugin options go in the object form in `opencode.json(c)`:
   of trust.
 - **memdoor team-solve**: the prompt-based `task.md` contract (Prompt /
   Deliverable / Check / Scope / Done when), baseline-aware Check,
-  tool-less ideators/reviewer/judge, the judge that saw none of the reasoning,
+  tool-less ideators/reviewers/judge, the judge that saw none of the reasoning,
   `verdict:` parsing, the Scope report, targets ("a step is done when its file
   is"), the single-repair-round shape (made configurable here), keeping the last
   passing tree, and single-call-first (`directFirst`).

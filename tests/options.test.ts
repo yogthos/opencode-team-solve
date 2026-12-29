@@ -4,7 +4,22 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DEFAULT_OPTIONS, parseModelRef, parseOptions } from "../src/team/options.js";
-import { agentSpecs, architectPermissions, ROLES, ROLE_IDS, rolePermissions, temperatures } from "../src/team/roles.js";
+import { agentSpecs, architectPermissions, ROLES, ROLE_IDS, rolePermissions, temperatures, type PermissionRule } from "../src/team/roles.js";
+
+function resolvePermission(perms: PermissionRule[], action: string, resource: string): "allow" | "deny" | "ask" {
+  const matches = (pattern: string, value: string) => {
+    const regex = pattern
+      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+      .replace(/\*/g, ".*")
+      .replace(/\?/g, ".");
+    return new RegExp(`^${regex}$`).test(value);
+  };
+  let effect: "allow" | "deny" | "ask" = "ask";
+  for (const rule of perms) {
+    if (matches(rule.action, action) && matches(rule.resource, resource)) effect = rule.effect;
+  }
+  return effect;
+}
 
 describe("parseOptions", () => {
   it("returns defaults for nothing or junk", () => {
@@ -77,7 +92,7 @@ describe("roles", () => {
   });
 
   it("denies every tool to the tool-less roles", () => {
-    for (const id of ["ideator-a", "ideator-b", "reviewer", "judge"] as const) {
+    for (const id of ["ideator-architecture", "ideator-implementation", "reviewer-architecture", "reviewer-implementation", "judge"] as const) {
       expect(ROLES[id].tools).toBe("none");
       expect(rolePermissions(id, ".runs", "/proj")).toEqual([{ action: "*", resource: "*", effect: "deny" }]);
     }
@@ -92,28 +107,73 @@ describe("roles", () => {
     expect(perms.some((p) => p.action === "shell" && p.effect === "allow")).toBe(false);
   });
 
-  it("lets the solver and repairer use tools but not spawn agents or runs", () => {
+  it("lets the solver and repairer use tools without prompting, but not spawn agents or runs", () => {
     for (const id of ["solver", "repairer"] as const) {
       const perms = rolePermissions(id, ".runs", "/proj");
+      expect(perms[0]).toEqual({ action: "*", resource: "*", effect: "allow" });
       expect(perms).toContainEqual({ action: "subagent", resource: "*", effect: "deny" });
       expect(perms).toContainEqual({ action: "team_*", resource: "*", effect: "deny" });
     }
   });
 
-  it("denies edit and subagent to the architect", () => {
-    expect(architectPermissions()).toEqual([
-      { action: "edit", resource: "*", effect: "deny" },
-      { action: "subagent", resource: "*", effect: "deny" },
-    ]);
+  it("allows the architect's routine tools without prompting but denies edit, write and subagent", () => {
+    const perms = architectPermissions();
+    expect(perms[0]).toEqual({ action: "*", resource: "*", effect: "allow" });
+    expect(perms).toContainEqual({ action: "edit", resource: "*", effect: "deny" });
+    expect(perms).toContainEqual({ action: "write", resource: "*", effect: "deny" });
+    expect(perms).toContainEqual({ action: "subagent", resource: "*", effect: "deny" });
+  });
+
+  it("resolves routine actions to allow or deny, never to ask (OpenCode's unmatched default)", () => {
+    const shell = "strings /opt/homebrew/Cellar/opencode-v2/2.6.7/bin/opencode | grep -E '^/session|abort' | head -40";
+    const architect = architectPermissions();
+    expect(resolvePermission(architect, "shell", shell)).toBe("allow");
+    expect(resolvePermission(architect, "read", "README.md")).toBe("allow");
+    expect(resolvePermission(architect, "edit", "src/app.ts")).toBe("deny");
+    expect(resolvePermission(architect, "write", "src/app.ts")).toBe("deny");
+    expect(resolvePermission(architect, "subagent", "*")).toBe("deny");
+
+    for (const id of ["solver", "repairer"] as const) {
+      const perms = rolePermissions(id, ".runs", "/proj");
+      expect(resolvePermission(perms, "shell", shell)).toBe("allow");
+      expect(resolvePermission(perms, "edit", "src/app.ts")).toBe("allow");
+      expect(resolvePermission(perms, "write", "src/app.ts")).toBe("allow");
+      expect(resolvePermission(perms, "subagent", "*")).toBe("deny");
+      expect(resolvePermission(perms, "team_solve", "*")).toBe("deny");
+    }
+
+    const planner = rolePermissions("planner", ".runs", "/proj");
+    expect(resolvePermission(planner, "read", "README.md")).toBe("allow");
+    expect(resolvePermission(planner, "edit", ".runs/r1/task.md")).toBe("allow");
+    expect(resolvePermission(planner, "edit", "src/app.ts")).toBe("deny");
+    expect(resolvePermission(planner, "shell", shell)).toBe("deny");
+
+    const reproducer = rolePermissions("reproducer", ".runs", "/proj");
+    expect(resolvePermission(reproducer, "shell", "./repro")).toBe("allow");
+    expect(resolvePermission(reproducer, "edit", "src/app.ts")).toBe("deny");
+
+    for (const id of ["ideator-architecture", "ideator-implementation", "reviewer-architecture", "reviewer-implementation", "judge"] as const) {
+      expect(resolvePermission(rolePermissions(id, ".runs", "/proj"), "shell", shell)).toBe("deny");
+    }
+  });
+
+  it("keeps secret-file reads at ask while allowing env examples", () => {
+    const roleRules = [architectPermissions(), ...(["planner", "solver", "repairer", "reproducer"] as const).map((id) => rolePermissions(id, ".runs", "/proj"))];
+    for (const perms of roleRules) {
+      expect(resolvePermission(perms, "read", ".env")).toBe("ask");
+      expect(resolvePermission(perms, "read", "config/.env.local")).toBe("ask");
+      expect(resolvePermission(perms, "read", ".env.example")).toBe("allow");
+    }
   });
 
   it("sets GVS5H temperatures per role, and none when disabled", () => {
     const t = temperatures(true);
     expect(t["team-planner"]).toBe(0.3);
-    expect(t["team-ideator-a"]).toBe(0.4);
-    expect(t["team-ideator-b"]).toBe(0.4);
+    expect(t["team-ideator-architecture"]).toBe(0.4);
+    expect(t["team-ideator-implementation"]).toBe(0.4);
     expect(t["team-solver"]).toBe(0.2);
-    expect(t["team-reviewer"]).toBe(0.2);
+    expect(t["team-reviewer-architecture"]).toBe(0.2);
+    expect(t["team-reviewer-implementation"]).toBe(0.2);
     expect(t["architect"]).toBeUndefined();
     expect(temperatures(false)).toEqual({});
   });
